@@ -55,10 +55,21 @@ struct JoyConHIDModeData {
 - (BOOL)startWithSDLOnlyMode:(BOOL)enabled;
 - (void)stop;
 
-- (void)postGamepadReport:(struct JoyConReportData)report;
-- (void)postMouseReport:(struct JoyConMouseReportData)report;
-- (void)postKeyboardReport:(struct JoyConKeyboardReportData)report;
-- (void)postNFCReport:(struct JoyConNFCReportData)report;
+// Bumped each time the user client is (re)opened. A change means the driver
+// has lost whatever state it was last sent.
+@property (nonatomic, assign, readonly) NSUInteger connectionGeneration;
+
+// The post methods return NO when the report did not reach the driver, so the
+// caller can keep it as "not sent". A dead connection is reopened
+// automatically; nothing here blocks beyond the IOKit call itself.
+- (BOOL)postGamepadReport:(struct JoyConReportData)report;
+- (BOOL)postMouseReport:(struct JoyConMouseReportData)report;
+- (BOOL)postKeyboardReport:(struct JoyConKeyboardReportData)report;
+- (BOOL)postNFCReport:(struct JoyConNFCReportData)report;
+
+// Tells macOS a person is using the Mac (wakes the display, resets the idle
+// timer). Rate-limited internally; safe to call per input event.
+- (void)declareUserActivity;
 - (BOOL)copyLatestRumbleReport:(struct JoyConRumbleReportData *)report;
 - (BOOL)setSDLOnlyMode:(BOOL)enabled;
 

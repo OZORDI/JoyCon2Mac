@@ -2,11 +2,17 @@ import SwiftUI
 
 struct MouseView: View {
     @EnvironmentObject var daemonBridge: DaemonBridge
-    @EnvironmentObject var controllerStore: ControllerStore
+    // The form is settings and status, so it reads the low-rate store and is
+    // rebuilt when a setting changes rather than on every packet. The one
+    // truly live part, the optical readout, is its own small view below.
+    @EnvironmentObject var controllerStore: ControllerOverviewStore
     @AppStorage("mouse.gyroOutputMode") private var gyroOutputModeRaw = GyroOutputMode.mouse.rawValue
     @AppStorage("mouse.gyroStickFullRate") private var gyroStickFullRate = 180.0
     @AppStorage("mouse.gyroStickMinimumOutput") private var gyroStickMinimumOutput = 0.12
     @AppStorage("mouse.gyroStickResponseCurve") private var gyroStickResponseCurve = 1.0
+    // 0 = tilt holds the stick, 1 = stick follows turn speed.
+    @AppStorage("mouse.gyroStickStyle") private var gyroStickStyle = 0
+    @AppStorage("mouse.gyroStickFullTilt") private var gyroStickFullTilt = 20.0
 
     private var leftController: ControllerState? {
         controllerStore.controllers.first(where: { $0.side == "left" })
@@ -61,69 +67,30 @@ struct MouseView: View {
         controllerStore.controllers.first?.gyroActivationSlot3 ?? .none
     }
 
+    // A settings-style pane, so it is a grouped Form: the system draws the
+    // section surfaces and control styling. No custom glass in the content
+    // layer; the one pane-level action lives in the glass toolbar (see
+    // PaneActions in MainWindow).
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                header
+        Form {
+            pointerSection
 
-                Divider()
-                pointerMethodPicker
-
-                if pointerMethod == .optical || gyroOutputMode == .mouse {
-                    Divider()
-                    modePicker
-                }
-
-                Divider()
-                if pointerMethod == .optical {
-                    sourcePicker
-                } else {
-                    gyroAimingControls
-                }
-
-                Divider()
-                buttonMapping
-
-                Divider()
-                testArea
-
-                Spacer()
+            if pointerMethod == .optical {
+                opticalSourceSection
+            } else {
+                gyroSection
+                gyroActivationSection
             }
-            .padding()
+
+            buttonMappingSection
+            liveSection
         }
+        .formStyle(.grouped)
     }
 
-    private var header: some View {
-        HStack {
-            Text("Mouse Configuration")
-                .font(.title)
-                .fontWeight(.bold)
-
-            Spacer()
-
-            Button {
-                if pointerMethod == .gyroAiming {
-                    daemonBridge.setGyroAimingEnabled(!gyroEnabled)
-                } else {
-                    daemonBridge.toggleMouseMode()
-                }
-            } label: {
-                Label(pointerMethod == .gyroAiming
-                      ? (gyroEnabled ? "Stop Aiming" : "Start Aiming")
-                      : "Cycle Mode",
-                      systemImage: pointerMethod == .gyroAiming
-                      ? (gyroEnabled ? "stop.fill" : "scope")
-                      : "computermouse.fill")
-            }
-            .buttonStyle(.bordered)
-        }
-    }
-
-    private var pointerMethodPicker: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Pointer Input")
-                .font(.headline)
-            Picker("Pointer Input", selection: Binding<PointerMethod>(
+    private var pointerSection: some View {
+        Section {
+            Picker("Input", selection: Binding<PointerMethod>(
                 get: { pointerMethod },
                 set: { daemonBridge.setPointerMethod($0) }
             )) {
@@ -131,48 +98,93 @@ struct MouseView: View {
                 Text("Gyro Aiming").tag(PointerMethod.gyroAiming)
             }
             .pickerStyle(.segmented)
+
+            if pointerMethod == .optical || gyroOutputMode == .mouse {
+                // Binding goes directly through setMouseMode() which forwards
+                // to the daemon's control channel. Picker tag ordering matches
+                // the daemon-authoritative enum (OFF / FAST / NORMAL / SLOW).
+                Picker("Speed", selection: Binding<MouseMode>(
+                    get: { mouseMode },
+                    set: { daemonBridge.setMouseMode($0) }
+                )) {
+                    Text("Off").tag(MouseMode.off)
+                    Text("Slow").tag(MouseMode.slow)
+                    Text("Normal").tag(MouseMode.normal)
+                    Text("Fast").tag(MouseMode.fast)
+                }
+                .pickerStyle(.segmented)
+            }
+        } header: {
+            Text("Pointer")
+        } footer: {
+            if pointerMethod == .optical || gyroOutputMode == .mouse {
+                footnote(pointerMethod == .optical
+                         ? "Press Chat (C) on the Right Joy-Con to cycle modes."
+                         : "The selected preset controls free-air pointer speed.")
+            }
         }
     }
 
-    private var modePicker: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Mouse Mode")
-                .font(.headline)
-
-            // Binding goes directly through setMouseMode() which forwards
-            // to the daemon's control channel. Picker tag ordering matches
-            // the daemon-authoritative enum (OFF / FAST / NORMAL / SLOW).
-            Picker("Mode", selection: Binding<MouseMode>(
-                get: { mouseMode },
-                set: { daemonBridge.setMouseMode($0) }
+    private var opticalSourceSection: some View {
+        Section {
+            Picker("Source", selection: Binding<MouseSource>(
+                get: { mouseSource },
+                set: { daemonBridge.setMouseSource($0) }
             )) {
-                Text("Off").tag(MouseMode.off)
-                Text("Slow").tag(MouseMode.slow)
-                Text("Normal").tag(MouseMode.normal)
-                Text("Fast").tag(MouseMode.fast)
+                Text("Auto").tag(MouseSource.auto)
+                Text("Left Joy-Con").tag(MouseSource.left)
+                Text("Right Joy-Con").tag(MouseSource.right)
             }
             .pickerStyle(.segmented)
 
-            Text(pointerMethod == .optical
-                 ? "Press Chat (C) on the Right Joy-Con to cycle modes."
-                 : "The selected preset controls free-air pointer speed.")
-                .font(.caption)
-                .foregroundColor(.secondary)
+            // Shows which Joy-Con is currently being used as the mouse right
+            // now (in Auto it flips whenever the other one is placed on a
+            // surface).
+            LabeledContent("Active") {
+                StatusBadge(title: activeSide.capitalized,
+                            color: activeSide == "left" ? .blue : .green)
+            }
+
+            // Per-side surface read-out. distance==0 means the Joy-Con
+            // is touching a surface; distance>0 (~12) means it's
+            // airborne at that distance. Auto adopts whichever side has
+            // distance==0 consistently.
+            LabeledContent("Surface") {
+                HStack(spacing: 8) {
+                    surfaceBadge(side: "left", distance: leftController?.mouseDistance ?? 0)
+                    surfaceBadge(side: "right", distance: rightController?.mouseDistance ?? 0)
+                }
+            }
+        } header: {
+            Text("Optical Source")
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                footnote("Auto picks whichever Joy-Con is resting on a surface (distance == 0). Switch sides any time without unpairing — the optical baseline resets on every switch so the cursor won't jump.")
+                footnote("Hold L + ZL or R + ZR on the active optical Joy-Con while moving it to invoke system swipes: left/right changes Spaces, up opens Mission Control, and down opens App Expose.")
+            }
         }
     }
 
-    private var gyroAimingControls: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("Gyro Source")
-                    .font(.headline)
-                Spacer()
-                Label(gyroStatusText, systemImage: gyroStatusIcon)
-                    .font(.caption)
-                    .foregroundColor(gyroOutputActive ? .green : (gyroEnabled ? .orange : .secondary))
+    private func surfaceBadge(side: String, distance: Int16) -> some View {
+        // Byte 0x17 is the optical sensor's distance reading. Zero means
+        // the Joy-Con is physically touching a surface (distance = 0);
+        // a non-zero value (~12) means it's airborne at that distance.
+        let onSurface = distance == 0
+        return StatusBadge(
+            title: "\(side.capitalized) · \(onSurface ? "on surface" : "airborne") (d=\(distance))",
+            color: onSurface ? .green : .secondary
+        )
+    }
+
+    private var gyroSection: some View {
+        Section {
+            LabeledContent("Status") {
+                StatusBadge(title: gyroStatusText,
+                            color: gyroOutputActive ? .green : (gyroEnabled ? .orange : .secondary),
+                            systemImage: gyroStatusIcon)
             }
 
-            Picker("Gyro Source", selection: Binding<GyroMouseSource>(
+            Picker("Source", selection: Binding<GyroMouseSource>(
                 get: { gyroSource },
                 set: { daemonBridge.setGyroMouseSource($0) }
             )) {
@@ -182,146 +194,138 @@ struct MouseView: View {
             }
             .pickerStyle(.segmented)
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Output")
-                    .font(.subheadline.weight(.semibold))
-                Picker("Output", selection: Binding<GyroOutputMode>(
-                    get: { gyroOutputMode },
-                    set: {
-                        gyroOutputModeRaw = $0.rawValue
-                        daemonBridge.setGyroOutputMode($0)
-                    }
-                )) {
-                    Text("Mouse Cursor").tag(GyroOutputMode.mouse)
-                    Text("Right Stick").tag(GyroOutputMode.rightStick)
+            Picker("Output", selection: Binding<GyroOutputMode>(
+                get: { gyroOutputMode },
+                set: {
+                    gyroOutputModeRaw = $0.rawValue
+                    daemonBridge.setGyroOutputMode($0)
                 }
-                .pickerStyle(.segmented)
+            )) {
+                Text("Mouse Cursor").tag(GyroOutputMode.mouse)
+                Text("Right Stick").tag(GyroOutputMode.rightStick)
             }
+            .pickerStyle(.segmented)
 
             if gyroOutputMode == .rightStick {
-                gyroStickControls
+                Picker("Stick Follows", selection: Binding<Int>(
+                    get: { gyroStickStyle },
+                    set: {
+                        gyroStickStyle = $0
+                        applyGyroStickSettings()
+                    }
+                )) {
+                    Text("Tilt").tag(0)
+                    Text("Turn Speed").tag(1)
+                }
+                .pickerStyle(.segmented)
+                if gyroStickStyle == 0 {
+                    sliderRow("Full Stick Tilt",
+                              value: $gyroStickFullTilt, in: 5...60, step: 1,
+                              display: "\(Int(gyroStickFullTilt))°")
+                } else {
+                    sliderRow("Full Stick Rate",
+                              value: $gyroStickFullRate, in: 30...720, step: 10,
+                              display: "\(Int(gyroStickFullRate)) deg/s")
+                }
+                sliderRow("Minimum Output",
+                          value: $gyroStickMinimumOutput, in: 0...0.5, step: 0.01,
+                          display: gyroStickMinimumOutput.formatted(.number.precision(.fractionLength(2))))
+                sliderRow("Response Curve",
+                          value: $gyroStickResponseCurve, in: 0.25...4, step: 0.05,
+                          display: gyroStickResponseCurve.formatted(.number.precision(.fractionLength(2))))
             }
 
-            HStack(spacing: 12) {
-                Button {
-                    daemonBridge.setGyroAimingEnabled(!gyroEnabled)
-                } label: {
-                    Label(gyroEnabled ? "Stop" : "Start",
-                          systemImage: gyroEnabled ? "stop.fill" : "scope")
-                }
-                .buttonStyle(.borderedProminent)
-
+            LabeledContent("Calibration") {
                 Button {
                     daemonBridge.calibrateGyroPointer()
                 } label: {
                     Label("Calibrate", systemImage: "scope")
                 }
-                .buttonStyle(.bordered)
             }
-
-            Text(gyroOutputMode == .mouse
-                 ? "Hold the selected Joy-Con still while calibrating. Rotation moves the pointer; stopping rotation stops it."
-                 : "Gyro aiming is added to the physical right stick. Releasing both inputs returns the stick to center.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Activation")
-                    .font(.subheadline.weight(.semibold))
-                Picker("Activation", selection: Binding<GyroActivationMode>(
-                    get: { gyroActivationMode },
-                    set: { applyGyroActivation(mode: $0) }
-                )) {
-                    ForEach(GyroActivationMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                if gyroActivationMode != .continuous {
-                    activationBindingPicker("Primary", selection: Binding(
-                        get: { gyroActivationSlot1 },
-                        set: { applyGyroActivation(slot1: $0) }
-                    ))
-                    activationBindingPicker("Secondary", selection: Binding(
-                        get: { gyroActivationSlot2 },
-                        set: { applyGyroActivation(slot2: $0) }
-                    ))
-                    activationBindingPicker("Tertiary", selection: Binding(
-                        get: { gyroActivationSlot3 },
-                        set: { applyGyroActivation(slot3: $0) }
-                    ))
-                }
-
-                Text(gyroActivationHelpText)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+        } header: {
+            Text("Gyro Aiming")
+        } footer: {
+            footnote(gyroOutputMode == .mouse
+                     ? "Hold the selected Joy-Con still while calibrating. Rotation moves the pointer; stopping rotation stops it."
+                     : (gyroStickStyle == 0
+                        ? "Gyro aiming is added to the physical right stick. Where the Joy-Con points when aiming starts is center; tilt away to push the stick and hold the tilt to keep it there."
+                        : "Gyro aiming is added to the physical right stick. Turning the Joy-Con pushes the stick; it returns to center when you stop turning."))
         }
     }
 
-    private var gyroStickControls: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Full Stick Rate")
-                Spacer()
-                Text("\(Int(gyroStickFullRate)) deg/s")
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-            }
-            Slider(value: Binding(
-                get: { gyroStickFullRate },
-                set: {
-                    gyroStickFullRate = $0
-                    applyGyroStickSettings()
+    private var gyroActivationSection: some View {
+        Section {
+            Picker("Mode", selection: Binding<GyroActivationMode>(
+                get: { gyroActivationMode },
+                set: { applyGyroActivation(mode: $0) }
+            )) {
+                ForEach(GyroActivationMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
                 }
-            ), in: 30...720, step: 10)
+            }
+            .pickerStyle(.segmented)
 
-            HStack {
-                Text("Minimum Output")
-                Spacer()
-                Text(gyroStickMinimumOutput.formatted(.number.precision(.fractionLength(2))))
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
+            if gyroActivationMode != .continuous {
+                activationBindingPicker("Primary", selection: Binding(
+                    get: { gyroActivationSlot1 },
+                    set: { applyGyroActivation(slot1: $0) }
+                ))
+                activationBindingPicker("Secondary", selection: Binding(
+                    get: { gyroActivationSlot2 },
+                    set: { applyGyroActivation(slot2: $0) }
+                ))
+                activationBindingPicker("Tertiary", selection: Binding(
+                    get: { gyroActivationSlot3 },
+                    set: { applyGyroActivation(slot3: $0) }
+                ))
             }
-            Slider(value: Binding(
-                get: { gyroStickMinimumOutput },
-                set: {
-                    gyroStickMinimumOutput = $0
-                    applyGyroStickSettings()
-                }
-            ), in: 0...0.5, step: 0.01)
+        } header: {
+            Text("Activation")
+        } footer: {
+            footnote(gyroActivationHelpText)
+        }
+    }
 
-            HStack {
-                Text("Response Curve")
-                Spacer()
-                Text(gyroStickResponseCurve.formatted(.number.precision(.fractionLength(2))))
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
+    private func sliderRow(_ title: String,
+                           value: Binding<Double>,
+                           in range: ClosedRange<Double>,
+                           step: Double,
+                           display: String) -> some View {
+        let snapped = Binding<Double>(
+            get: { value.wrappedValue },
+            set: {
+                value.wrappedValue = $0
+                applyGyroStickSettings()
             }
-            Slider(value: Binding(
-                get: { gyroStickResponseCurve },
-                set: {
-                    gyroStickResponseCurve = $0
-                    applyGyroStickSettings()
-                }
-            ), in: 0.25...4, step: 0.05)
+        ).snapped(to: step)
+
+        return LabeledContent(title) {
+            HStack(spacing: 12) {
+                Slider(value: snapped, in: range)
+                    .labelsHidden()
+                    .frame(minWidth: 160, idealWidth: 240, maxWidth: 280)
+                Text(display)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 72, alignment: .trailing)
+            }
         }
     }
 
     private func activationBindingPicker(_ title: String,
                                          selection: Binding<GyroActivationBinding>) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Picker(title, selection: selection) {
-                ForEach(GyroActivationBinding.allCases) { binding in
-                    Text(binding.label).tag(binding)
-                }
+        Picker(title, selection: selection) {
+            ForEach(GyroActivationBinding.allCases) { binding in
+                Text(binding.label).tag(binding)
             }
-            .labelsHidden()
-            .frame(width: 190)
         }
+    }
+
+    private func footnote(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func applyGyroActivation(mode: GyroActivationMode? = nil,
@@ -358,11 +362,16 @@ struct MouseView: View {
         daemonBridge.setGyroStickSettings(
             fullRate: gyroStickFullRate,
             minimumOutput: gyroStickMinimumOutput,
-            responseCurve: gyroStickResponseCurve
+            responseCurve: gyroStickResponseCurve,
+            style: gyroStickStyle,
+            fullTilt: gyroStickFullTilt
         )
     }
 
     private var gyroStatusText: String {
+        if !controllerStore.controllers.contains(where: { $0.isConnected }) {
+            return "Waiting for Joy-Con"
+        }
         if gyroCalibrating { return "Calibrating" }
         if !gyroEnabled { return "Stopped" }
         if gyroOutputActive { return "Active: \(gyroActiveSource.capitalized)" }
@@ -379,164 +388,94 @@ struct MouseView: View {
         return gyroEnabled ? "hand.raised.fill" : "pause.circle"
     }
 
-    private var sourcePicker: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Mouse Source")
-                    .font(.headline)
-                Spacer()
-                // Active-side pill. Shows which Joy-Con is currently being
-                // used as the mouse right now (in Auto it flips whenever the
-                // other one is placed on a surface).
-                Text("Active: \(activeSide.capitalized)")
-                    .font(.caption)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(activeSide == "left" ? Color.blue.opacity(0.2) : Color.green.opacity(0.2))
-                    .clipShape(Capsule())
-            }
-
-            Picker("Source", selection: Binding<MouseSource>(
-                get: { mouseSource },
-                set: { daemonBridge.setMouseSource($0) }
-            )) {
-                Text("Auto").tag(MouseSource.auto)
-                Text("Left Joy-Con").tag(MouseSource.left)
-                Text("Right Joy-Con").tag(MouseSource.right)
-            }
-            .pickerStyle(.segmented)
-
-            Text("Auto picks whichever Joy-Con is resting on a surface (distance == 0). Switch sides any time without unpairing — the optical baseline resets on every switch so the cursor won't jump.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            Text("Hold L + ZL or R + ZR on the active optical Joy-Con while moving it to invoke system swipes: left/right changes Spaces, up opens Mission Control, and down opens App Expose.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            // Per-side surface read-out. distance==0 means the Joy-Con
-            // is touching a surface; distance>0 (~12) means it's
-            // airborne at that distance. Auto adopts whichever side has
-            // distance==0 consistently.
-            HStack(spacing: 14) {
-                surfaceBadge(side: "left", distance: leftController?.mouseDistance ?? 0)
-                surfaceBadge(side: "right", distance: rightController?.mouseDistance ?? 0)
-            }
-        }
-    }
-
-    private func surfaceBadge(side: String, distance: Int16) -> some View {
-        // Byte 0x17 is the optical sensor's distance reading. Zero means
-        // the Joy-Con is physically touching a surface (distance = 0);
-        // a non-zero value (~12) means it's airborne at that distance.
-        let onSurface = distance == 0
-        let isActive = activeSide == side
-        return HStack(spacing: 6) {
-            Circle()
-                .fill(onSurface ? Color.green : Color.secondary.opacity(0.4))
-                .frame(width: 9, height: 9)
-            Text("\(side.capitalized) · \(onSurface ? "on surface" : "airborne")")
-                .font(.caption)
-            Text("(d=\(distance))")
-                .font(.caption2)
-                .foregroundColor(.secondary)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(isActive ? Color.accentColor.opacity(0.15) : Color(NSColor.controlBackgroundColor))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(isActive ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: isActive ? 1.5 : 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var buttonMapping: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Button Mapping")
-                .font(.headline)
-
-            VStack(alignment: .leading, spacing: 8) {
-                // Mapping depends on which side is the active mouse.
-                // joycon2cpp's right layout: R = Left-click, ZR = Right-click, R3 = Middle-click.
-                // Matching left layout: L = Left, ZL = Right, L3 = Middle.
-                if pointerMethod == .gyroAiming && gyroSource == .fused {
-                    mappingRow(from: "L / R", to: "Left Click")
-                    mappingRow(from: "ZL / ZR", to: "Right Click")
-                    mappingRow(from: "L3 / R3", to: "Middle Click")
-                } else {
-                    let isLeftMouse = pointerMethod == .gyroAiming
-                        ? gyroSource == .left
-                        : activeSide == "left"
-                    mappingRow(from: isLeftMouse ? "L" : "R", to: "Left Click")
-                    mappingRow(from: isLeftMouse ? "ZL" : "ZR", to: "Right Click")
-                    mappingRow(from: isLeftMouse ? "L3" : "R3", to: "Middle Click")
-                    if pointerMethod == .optical {
-                        mappingRow(from: "Joystick Y", to: "Scroll Wheel")
-                        mappingRow(from: "Joystick X ± edge", to: "Forward / Back")
-                    }
+    private var buttonMappingSection: some View {
+        Section("Button Mapping") {
+            // Mapping depends on which side is the active mouse.
+            // joycon2cpp's right layout: R = Left-click, ZR = Right-click, R3 = Middle-click.
+            // Matching left layout: L = Left, ZL = Right, L3 = Middle.
+            if pointerMethod == .gyroAiming && gyroSource == .fused {
+                mappingRow(from: "L / R", to: "Left Click")
+                mappingRow(from: "ZL / ZR", to: "Right Click")
+                mappingRow(from: "L3 / R3", to: "Middle Click")
+            } else {
+                let isLeftMouse = pointerMethod == .gyroAiming
+                    ? gyroSource == .left
+                    : activeSide == "left"
+                mappingRow(from: isLeftMouse ? "L" : "R", to: "Left Click")
+                mappingRow(from: isLeftMouse ? "ZL" : "ZR", to: "Right Click")
+                mappingRow(from: isLeftMouse ? "L3" : "R3", to: "Middle Click")
+                if pointerMethod == .optical {
+                    mappingRow(from: "Joystick Y", to: "Scroll Wheel")
+                    mappingRow(from: "Joystick X ± edge", to: "Forward / Back")
                 }
             }
         }
     }
 
     private func mappingRow(from source: String, to target: String) -> some View {
-        HStack {
-            Text(source).frame(width: 160, alignment: .leading)
-            Image(systemName: "arrow.right").foregroundColor(.secondary)
-            Text(target).foregroundColor(.blue)
+        LabeledContent(source) {
+            Text(target)
         }
     }
 
-    private var testArea: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Mouse Test Area")
-                .font(.headline)
-
-            ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(NSColor.controlBackgroundColor))
-                    .frame(height: 200)
-
-                if pointerMethod == .gyroAiming {
-                    VStack(spacing: 10) {
-                        Image(systemName: "scope")
-                            .font(.system(size: 34))
-                        Text(gyroEnabled ? "Gyro pointer active" : "Gyro pointer paused")
-                            .font(.headline)
-                        Text("Source: \(gyroActiveSource.capitalized)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                } else if let c = activeSide == "left" ? leftController : rightController {
-                    VStack(spacing: 8) {
-                        Text("Optical Sensor · \(activeSide.capitalized)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        HStack(spacing: 20) {
-                            opticalCell(label: "ΔX", value: "\(c.mouseX)")
-                            opticalCell(label: "ΔY", value: "\(c.mouseY)")
-                            opticalCell(label: "Distance", value: "\(c.mouseDistance)")
-                        }
-
-                        Text("Move the active Joy-Con over a surface to test.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                } else {
-                    Text("No controller connected")
-                        .foregroundColor(.secondary)
+    private var liveSection: some View {
+        Section("Live Sensor") {
+            if pointerMethod == .gyroAiming {
+                LabeledContent("Gyro Pointer") {
+                    StatusBadge(title: gyroEnabled ? "Active" : "Paused",
+                                color: gyroEnabled ? .green : .secondary,
+                                systemImage: "scope")
                 }
+                LabeledContent("Source", value: gyroActiveSource.capitalized)
+            } else if (activeSide == "left" ? leftController : rightController) != nil {
+                LabeledContent("Optical Sensor", value: activeSide.capitalized)
+                OpticalLiveReadout(side: activeSide)
+                footnote("Move the active Joy-Con over a surface to test.")
+            } else {
+                Text("No controller connected")
+                    .foregroundStyle(.secondary)
             }
         }
     }
+}
 
-    private func opticalCell(label: String, value: String) -> some View {
-        VStack {
-            Text(label).font(.caption)
-            Text(value).font(.title2).monospacedDigit()
+/// Live optical-sensor numbers. Observes the 30 Hz store by itself so that
+/// only this row is redrawn at that rate, not the whole form.
+private struct OpticalLiveReadout: View {
+    let side: String
+    @EnvironmentObject private var liveStore: ControllerStore
+    @Environment(\.isActivePane) private var isActivePane
+
+    var body: some View {
+        // Skips the redraw entirely while the pane is hidden.
+        Memo([isActivePane ? AnyHashable(liveStore.revision) : AnyHashable(false), side]) {
+            readout
         }
+        .equatable()
+    }
+
+    private var readout: some View {
+        let controller = liveStore.controllers.first { $0.side == side }
+        return HStack(spacing: 0) {
+            cell(label: "ΔX", value: controller.map { "\($0.mouseX)" } ?? "–")
+            Divider()
+            cell(label: "ΔY", value: controller.map { "\($0.mouseY)" } ?? "–")
+            Divider()
+            cell(label: "Distance", value: controller.map { "\($0.mouseDistance)" } ?? "–")
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func cell(label: String, value: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.title2.weight(.medium))
+                .monospacedDigit()
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -544,5 +483,6 @@ struct MouseView: View {
     MouseView()
         .environmentObject(DaemonBridge.shared)
         .environmentObject(DaemonBridge.shared.controllerStore)
+        .environmentObject(DaemonBridge.shared.overviewStore)
         .frame(width: 800, height: 600)
 }

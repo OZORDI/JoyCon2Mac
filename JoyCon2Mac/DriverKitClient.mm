@@ -1,5 +1,8 @@
 #import "DriverKitClient.h"
 #import <IOKit/IOKitLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#include <time.h>
+#include <string.h>
 
 static BOOL servicePropertyEquals(io_service_t service, CFStringRef key, CFStringRef expected) {
     if (service == IO_OBJECT_NULL) return NO;
@@ -30,7 +33,7 @@ static io_service_t copyVirtualJoyConServiceFromIterator(io_iterator_t iterator)
 }
 
 static io_service_t copyVirtualJoyConService(void) {
-    io_service_t service = IOServiceGetMatchingService(kIOMasterPortDefault,
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
                                                        IOServiceNameMatching("VirtualJoyConDriver"));
     if (service != IO_OBJECT_NULL) {
         if (isVirtualJoyConService(service)) {
@@ -39,7 +42,7 @@ static io_service_t copyVirtualJoyConService(void) {
         IOObjectRelease(service);
     }
 
-    service = IOServiceGetMatchingService(kIOMasterPortDefault,
+    service = IOServiceGetMatchingService(kIOMainPortDefault,
                                           IOServiceMatching("VirtualJoyConDriver"));
     if (service != IO_OBJECT_NULL) {
         if (isVirtualJoyConService(service)) {
@@ -49,7 +52,7 @@ static io_service_t copyVirtualJoyConService(void) {
     }
 
     io_iterator_t iterator = IO_OBJECT_NULL;
-    kern_return_t kr = IOServiceGetMatchingServices(kIOMasterPortDefault,
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault,
                                                     IOServiceMatching("IOUserService"),
                                                     &iterator);
     if (kr != KERN_SUCCESS || iterator == IO_OBJECT_NULL) {
@@ -61,13 +64,32 @@ static io_service_t copyVirtualJoyConService(void) {
     return service;
 }
 
+// Seconds awake; immune to wall-clock changes.
+static CFTimeInterval DriverUptimeNow(void) {
+    return (CFTimeInterval)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e9;
+}
+
+// After this many back-to-back failures the user client is treated as dead
+// (the dext was replaced, crashed, or unloaded) and reopened.
+static const int kFailuresBeforeReconnect = 3;
+static const CFTimeInterval kReconnectIntervalSeconds = 1.0;
+static const CFTimeInterval kUserActivityIntervalSeconds = 2.0;
+
 @interface DriverKitClient ()
 @property (nonatomic, assign) io_service_t service;
 @property (nonatomic, assign) io_connect_t connection;
 @property (nonatomic, assign) BOOL isRunning;
+@property (nonatomic, assign) NSUInteger connectionGeneration;
 @end
 
-@implementation DriverKitClient
+@implementation DriverKitClient {
+    BOOL _wantsConnection;
+    BOOL _sdlOnly;
+    int _consecutiveFailures;
+    CFTimeInterval _lastConnectAttempt;
+    CFTimeInterval _lastUserActivity;
+    IOPMAssertionID _userActivityAssertion;
+}
 
 - (instancetype)init {
     self = [super init];
@@ -75,6 +97,7 @@ static io_service_t copyVirtualJoyConService(void) {
         _service = IO_OBJECT_NULL;
         _connection = IO_OBJECT_NULL;
         _isRunning = NO;
+        _userActivityAssertion = kIOPMNullAssertionID;
     }
     return self;
 }
@@ -91,29 +114,45 @@ static io_service_t copyVirtualJoyConService(void) {
 }
 
 - (BOOL)startWithSDLOnlyMode:(BOOL)enabled {
-    if (_isRunning) return YES;
+    @synchronized (self) {
+        // Remember the intent even if the dext is not there yet (it can lose
+        // the race at login). Every later post retries the connection.
+        _wantsConnection = YES;
+        _sdlOnly = enabled;
+        if (_isRunning) return YES;
+        _lastConnectAttempt = DriverUptimeNow();
+        return [self openConnectionLocked];
+    }
+}
 
-    _service = copyVirtualJoyConService();
-    if (_service == IO_OBJECT_NULL) {
-        NSLog(@"[DriverKitClient] ✗ VirtualJoyConDriver not found. Is the extension loaded?");
+// Caller holds @synchronized(self).
+- (BOOL)openConnectionLocked {
+    io_service_t service = copyVirtualJoyConService();
+    if (service == IO_OBJECT_NULL) {
         return NO;
     }
 
-    uint32_t type = enabled ? 1 : 0;
-    kern_return_t ret = IOServiceOpen(_service, mach_task_self(), type, &_connection);
+    io_connect_t connection = IO_OBJECT_NULL;
+    uint32_t type = _sdlOnly ? 1 : 0;
+    kern_return_t ret = IOServiceOpen(service, mach_task_self(), type, &connection);
     if (ret != KERN_SUCCESS) {
         NSLog(@"[DriverKitClient] ✗ Failed to open connection: 0x%x", ret);
-        IOObjectRelease(_service);
-        _service = IO_OBJECT_NULL;
+        IOObjectRelease(service);
         return NO;
     }
 
+    _service = service;
+    _connection = connection;
     _isRunning = YES;
-    NSLog(@"[DriverKitClient] ✓ Connected to VirtualJoyConDriver (SDL-only=%d)", enabled);
+    _consecutiveFailures = 0;
+    _connectionGeneration += 1;
+    NSLog(@"[DriverKitClient] ✓ Connected to VirtualJoyConDriver (SDL-only=%d, generation=%lu)",
+          _sdlOnly, (unsigned long)_connectionGeneration);
     return YES;
 }
 
-- (void)stop {
+// Caller holds @synchronized(self).
+- (void)closeConnectionLocked {
     if (_connection != IO_OBJECT_NULL) {
         IOServiceClose(_connection);
         _connection = IO_OBJECT_NULL;
@@ -125,80 +164,131 @@ static io_service_t copyVirtualJoyConService(void) {
     _isRunning = NO;
 }
 
-- (void)postGamepadReport:(struct JoyConReportData)report {
-    if (!_isRunning || _connection == IO_OBJECT_NULL) return;
-    
-    size_t outputSize = 0;
-    // Method selector 0 for postGamepadReport
-    kern_return_t ret = IOConnectCallStructMethod(_connection, 0, &report, sizeof(report), NULL, &outputSize);
-    if (ret != KERN_SUCCESS) {
-        static int errorCount = 0;
-        if (errorCount++ % 120 == 0) NSLog(@"[DriverKitClient] Failed to post gamepad report: 0x%x", ret);
+- (void)stop {
+    @synchronized (self) {
+        _wantsConnection = NO;
+        [self closeConnectionLocked];
     }
 }
 
-- (void)postMouseReport:(struct JoyConMouseReportData)report {
-    if (!_isRunning || _connection == IO_OBJECT_NULL) return;
-    
-    size_t outputSize = 0;
-    // Method selector 1 for postMouseReport
-    kern_return_t ret = IOConnectCallStructMethod(_connection, 1, &report, sizeof(report), NULL, &outputSize);
-    if (ret != KERN_SUCCESS) {
-        static int errorCount = 0;
-        if (errorCount++ % 120 == 0) NSLog(@"[DriverKitClient] Failed to post mouse report: 0x%x", ret);
+// Returns a usable connection, reopening it if the previous one died. The
+// reopen is throttled so a missing dext costs one registry lookup a second,
+// not one per input packet.
+- (io_connect_t)liveConnection {
+    @synchronized (self) {
+        if (_isRunning && _connection != IO_OBJECT_NULL) {
+            return _connection;
+        }
+        if (!_wantsConnection) {
+            return IO_OBJECT_NULL;
+        }
+        const CFTimeInterval now = DriverUptimeNow();
+        if (now - _lastConnectAttempt < kReconnectIntervalSeconds) {
+            return IO_OBJECT_NULL;
+        }
+        _lastConnectAttempt = now;
+        return [self openConnectionLocked] ? _connection : IO_OBJECT_NULL;
     }
 }
 
-- (void)postKeyboardReport:(struct JoyConKeyboardReportData)report {
-    if (!_isRunning || _connection == IO_OBJECT_NULL) return;
-
-    size_t outputSize = 0;
-    kern_return_t ret = IOConnectCallStructMethod(_connection, 5, &report, sizeof(report), NULL, &outputSize);
-    if (ret != KERN_SUCCESS) {
-        static int errorCount = 0;
-        if (errorCount++ % 120 == 0) NSLog(@"[DriverKitClient] Failed to post keyboard report: 0x%x", ret);
-    }
-}
-
-- (void)postNFCReport:(struct JoyConNFCReportData)report {
-    if (!_isRunning || _connection == IO_OBJECT_NULL) return;
-    
-    size_t outputSize = 0;
-    // Method selector 2 for postNFCReport
-    kern_return_t ret = IOConnectCallStructMethod(_connection, 2, &report, sizeof(report), NULL, &outputSize);
-    if (ret != KERN_SUCCESS) {
-        static int errorCount = 0;
-        if (errorCount++ % 120 == 0) NSLog(@"[DriverKitClient] Failed to post NFC report: 0x%x", ret);
-    }
-}
-
-- (BOOL)copyLatestRumbleReport:(struct JoyConRumbleReportData *)report {
-    if (!_isRunning || _connection == IO_OBJECT_NULL || !report) return NO;
-
-    size_t outputSize = sizeof(*report);
-    kern_return_t ret = IOConnectCallStructMethod(_connection, 3, NULL, 0, report, &outputSize);
-    if (ret != KERN_SUCCESS || outputSize != sizeof(*report)) {
-        static int errorCount = 0;
-        if (errorCount++ % 120 == 0) {
-            NSLog(@"[DriverKitClient] Failed to copy rumble report: 0x%x size=%zu", ret, outputSize);
+// Every call into the dext reports its result here. Reports used to be
+// dropped forever once the user client went stale, because nothing ever
+// reopened it.
+- (BOOL)noteResult:(kern_return_t)ret forConnection:(io_connect_t)connection operation:(const char *)operation {
+    @synchronized (self) {
+        if (ret == KERN_SUCCESS) {
+            _consecutiveFailures = 0;
+            return YES;
+        }
+        if (connection != _connection) {
+            return NO;   // already replaced by another thread
+        }
+        _consecutiveFailures += 1;
+        if (_consecutiveFailures == 1) {
+            NSLog(@"[DriverKitClient] %s failed: 0x%x", operation, ret);
+        }
+        if (_consecutiveFailures >= kFailuresBeforeReconnect) {
+            NSLog(@"[DriverKitClient] Connection to the driver looks dead (0x%x); reopening", ret);
+            [self closeConnectionLocked];
+            _consecutiveFailures = 0;
+            _lastConnectAttempt = 0;   // retry on the very next call
         }
         return NO;
     }
-    return YES;
+}
+
+- (BOOL)callSelector:(uint32_t)selector
+               input:(const void *)input
+           inputSize:(size_t)inputSize
+           operation:(const char *)operation {
+    io_connect_t connection = [self liveConnection];
+    if (connection == IO_OBJECT_NULL) return NO;
+    size_t outputSize = 0;
+    kern_return_t ret = IOConnectCallStructMethod(connection, selector, input, inputSize, NULL, &outputSize);
+    return [self noteResult:ret forConnection:connection operation:operation];
+}
+
+- (void)declareUserActivity {
+    @synchronized (self) {
+        const CFTimeInterval now = DriverUptimeNow();
+        if (now - _lastUserActivity < kUserActivityIntervalSeconds) {
+            return;
+        }
+        _lastUserActivity = now;
+    }
+    // Tells the power manager a person is using the Mac: wakes a sleeping
+    // display and restarts the idle timer. Without it, controller input sent
+    // after the display has slept is swallowed instead of delivered.
+    IOPMAssertionDeclareUserActivity(CFSTR("Joy-Con input"),
+                                     kIOPMUserActiveLocal,
+                                     &_userActivityAssertion);
+}
+
+- (BOOL)postGamepadReport:(struct JoyConReportData)report {
+    // Method selector 0 for postGamepadReport
+    return [self callSelector:0 input:&report inputSize:sizeof(report) operation:"post gamepad report"];
+}
+
+- (BOOL)postMouseReport:(struct JoyConMouseReportData)report {
+    if (report.buttons != 0 || report.deltaX != 0 || report.deltaY != 0 || report.scroll != 0) {
+        [self declareUserActivity];
+    }
+    // Method selector 1 for postMouseReport
+    return [self callSelector:1 input:&report inputSize:sizeof(report) operation:"post mouse report"];
+}
+
+- (BOOL)postKeyboardReport:(struct JoyConKeyboardReportData)report {
+    static const struct JoyConKeyboardReportData empty = {};
+    if (memcmp(&report, &empty, sizeof(report)) != 0) {
+        [self declareUserActivity];
+    }
+    return [self callSelector:5 input:&report inputSize:sizeof(report) operation:"post keyboard report"];
+}
+
+- (BOOL)postNFCReport:(struct JoyConNFCReportData)report {
+    // Method selector 2 for postNFCReport
+    return [self callSelector:2 input:&report inputSize:sizeof(report) operation:"post NFC report"];
+}
+
+- (BOOL)copyLatestRumbleReport:(struct JoyConRumbleReportData *)report {
+    if (!report) return NO;
+    io_connect_t connection = [self liveConnection];
+    if (connection == IO_OBJECT_NULL) return NO;
+    size_t outputSize = sizeof(*report);
+    kern_return_t ret = IOConnectCallStructMethod(connection, 3, NULL, 0, report, &outputSize);
+    if (![self noteResult:ret forConnection:connection operation:"copy rumble report"]) {
+        return NO;
+    }
+    return outputSize == sizeof(*report);
 }
 
 - (BOOL)setSDLOnlyMode:(BOOL)enabled {
-    if (!_isRunning || _connection == IO_OBJECT_NULL) return NO;
-
+    @synchronized (self) {
+        _sdlOnly = enabled;   // also applied when the connection is reopened
+    }
     struct JoyConHIDModeData mode = {};
     mode.sdlOnly = enabled ? 1 : 0;
-    size_t outputSize = 0;
-    kern_return_t ret = IOConnectCallStructMethod(_connection, 4, &mode, sizeof(mode), NULL, &outputSize);
-    if (ret != KERN_SUCCESS) {
-        NSLog(@"[DriverKitClient] Failed to set SDL-only mode=%d: 0x%x", enabled, ret);
-        return NO;
-    }
-    return YES;
+    return [self callSelector:4 input:&mode inputSize:sizeof(mode) operation:"set SDL-only mode"];
 }
 
 + (uint32_t)convertButtonsToHID:(uint32_t)leftButtons rightButtons:(uint32_t)rightButtons dpadUp:(BOOL)up dpadDown:(BOOL)down dpadLeft:(BOOL)left dpadRight:(BOOL)right {

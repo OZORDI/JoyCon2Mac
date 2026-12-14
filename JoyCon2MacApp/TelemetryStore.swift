@@ -19,8 +19,10 @@ class TelemetryStore: ObservableObject {
     private let coalesceInterval: TimeInterval = 0.2
     private init() {}
 
-    func append(_ line: String) {
-        guard !line.isEmpty else { return }
+    /// Lines above the level chosen in Settings (the "logLevel" preference)
+    /// are discarded here, before they cost any main-thread work.
+    func append(_ line: String, level: LogLevel = .info) {
+        guard !line.isEmpty, level <= LogLevel.current else { return }
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
                 self?.appendOnMain(line)

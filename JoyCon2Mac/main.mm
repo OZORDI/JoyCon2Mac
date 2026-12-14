@@ -4,6 +4,7 @@
 #import "DriverKitClient.h"
 #import "MouseEmitter.h"
 #include "JoyConDecoder.h"
+#include "TelemetryStream.h"
 #include <iostream>
 #include <iomanip>
 #include <sstream>
@@ -56,8 +57,12 @@ static bool g_sdlOnlyMode = false;
 static bool g_debugInput = false;   // targeted dpad + right-stick trace, opt-in
                                     // with --debug-input to avoid routine disk I/O.
 static FILE *g_debugInputFile = nullptr;    // mirrors trace lines to a file you can tail
-static FILE *g_jsonFile = nullptr;
+// Telemetry stream to the GUI. The destination is a FIFO and the GUI is free
+// to fall behind, so this must never block the input path: see
+// TelemetryStream.h.
+static TelemetryStream g_jsonStream;
 static bool g_jsonFileRequested = false;
+static id<NSObject> g_inputActivity = nil;
 static NSString *g_jsonOutputPath = nil;
 static NSDate *g_lastPrintTime = nil;
 static CFAbsoluteTime g_lastJSONLeftTime = 0;
@@ -78,6 +83,12 @@ static dispatch_source_t g_rumblePollTimer = nullptr;
 static uint32_t g_lastRumbleSequence = 0;
 static JoyConReportData g_lastGamepadReport = {};
 static bool g_haveLastGamepadReport = false;
+// Set whenever the driver may not hold the current gamepad state (first
+// report, a failed post, or a reopened driver connection), so the next packet
+// is sent even if nothing changed.
+static bool g_gamepadResendNeeded = true;
+static NSUInteger g_lastDriverGeneration = 0;
+static uint64_t g_heartbeatTicks = 0;
 static bool g_findLeftActive = false;
 static bool g_findRightActive = false;
 static CFAbsoluteTime g_findShakeStartLeft = 0;
@@ -187,15 +198,45 @@ static void traceRightStickTransmit(uint32_t packetCount, JoyConSide side, const
 }
 
 
-static void emitJSONLine(const std::string& line) {
-    if (g_jsonFile) {
-        if (fprintf(g_jsonFile, "%s\n", line.c_str()) < 0 || fflush(g_jsonFile) != 0) {
-            fclose(g_jsonFile);
-            g_jsonFile = nullptr;
-        }
-    } else if (!g_jsonFileRequested) {
-        std::cout << line << std::endl;
+static void flushJSONQueue() {
+    if (g_jsonFileRequested) {
+        g_jsonStream.flush();
     }
+}
+
+// `droppable` marks high-rate snapshots (controller state) that may be
+// discarded when the GUI is not keeping up.
+// Diagnostic raw-packet capture, started by the "captureIMU" control command.
+// One line per input packet: monotonic nanoseconds, side, full packet hex.
+// The file is fully buffered and only touched while a capture is running.
+static FILE *g_captureFile = nullptr;
+static uint64_t g_captureEndNanos = 0;
+
+static void capturePacketIfActive(const std::vector<uint8_t>& buffer, JoyConSide side) {
+    if (!g_captureFile) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now >= g_captureEndNanos) {
+        fclose(g_captureFile);
+        g_captureFile = nullptr;
+        return;
+    }
+    char line[2 * 96 + 48];
+    int length = snprintf(line, sizeof(line), "%llu %c ",
+                          (unsigned long long)now, side == JoyConSide::Left ? 'L' : 'R');
+    const size_t count = std::min<size_t>(buffer.size(), 96);
+    for (size_t i = 0; i < count; i++) {
+        length += snprintf(line + length, sizeof(line) - (size_t)length, "%02x", buffer[i]);
+    }
+    line[length++] = '\n';
+    fwrite(line, 1, (size_t)length, g_captureFile);
+}
+
+static void emitJSONLine(const std::string& line, bool droppable = false) {
+    if (!g_jsonFileRequested) {
+        std::cout << line << std::endl;
+        return;
+    }
+    g_jsonStream.emit(line, droppable);
 }
 
 static std::string jsonEscape(const char *value) {
@@ -217,7 +258,12 @@ static std::string jsonEscape(const char *value) {
 
 void onJoyConStatus(JoyConSide side, const char *status, const char *message, const char *name) {
     if (status && std::strcmp(status, "disconnected") == 0 && g_mouseEmitter) {
-        [g_mouseEmitter resetGyroAiming];
+        // Drop any held or toggled activation, but keep aiming switched on.
+        // This used to turn gyro aiming off whenever either Joy-Con dropped,
+        // even the one that was not the gyro source.
+        @synchronized (g_mouseEmitter) {
+            [g_mouseEmitter clearGyroActivationState];
+        }
     }
     if (!g_emitJSON) {
         return;
@@ -348,11 +394,13 @@ void toggleMouseMode() {
 static void applySDLOnlyMode(bool enabled) {
     g_sdlOnlyMode = enabled;
 
-    if (!g_driverClient || !g_driverClient.isRunning) {
+    if (!g_driverClient) {
         emitDaemonEvent("sdlOnlyMode", enabled ? "pending=1 driver=missing" : "pending=0 driver=missing");
         return;
     }
 
+    // The client remembers the mode even if the driver is not reachable
+    // right now, and applies it when the connection is (re)opened.
     BOOL ok = [g_driverClient setSDLOnlyMode:enabled ? YES : NO];
     if (ok && enabled && g_haveLastGamepadReport) {
         [g_driverClient postGamepadReport:g_lastGamepadReport];
@@ -412,8 +460,10 @@ static void updateFindShakeStop(JoyConSide side, const MotionData& motion) {
     *lastMotion = motion;
     *haveLastMotion = true;
 
-    bool strongShake = gyroMagnitude > 125.0f || accelJerk > 0.45f || std::fabs(accelMagnitude - 1.0f) > 0.55f;
-    bool mediumShake = gyroMagnitude > 70.0f && accelJerk > 0.18f;
+    // Gyro limits were tuned under the old (~8x low) gyro scale.
+    const float gyroScale = static_cast<float>(kGyroLegacyScaleRatio);
+    bool strongShake = gyroMagnitude > 125.0f * gyroScale || accelJerk > 0.45f || std::fabs(accelMagnitude - 1.0f) > 0.55f;
+    bool mediumShake = gyroMagnitude > 70.0f * gyroScale && accelJerk > 0.18f;
     const bool shaking = strongShake || mediumShake;
     if (!shaking) {
         *shakeStart = 0;
@@ -590,6 +640,14 @@ static void applyControlCommand(NSDictionary *command) {
         if ([responseCurve isKindOfClass:[NSNumber class]]) {
             g_mouseEmitter.gyroStickResponseCurve = responseCurve.doubleValue;
         }
+        NSNumber *style = command[@"style"];
+        NSNumber *fullTilt = command[@"fullTilt"];
+        if ([style isKindOfClass:[NSNumber class]]) {
+            g_mouseEmitter.gyroStickStyle = style.integerValue;
+        }
+        if ([fullTilt isKindOfClass:[NSNumber class]]) {
+            g_mouseEmitter.gyroStickFullTiltAngle = fullTilt.doubleValue;
+        }
         emitDaemonEvent("gyroStickSettings", "applied=1");
     } else if ([cmd isEqualToString:@"setGyroAimingEnabled"]) {
         if (!g_mouseEmitter) return;
@@ -597,6 +655,21 @@ static void applyControlCommand(NSDictionary *command) {
         if (![value isKindOfClass:[NSNumber class]]) return;
         g_mouseEmitter.gyroAimingEnabled = value.boolValue;
         emitDaemonEvent("gyroAiming", value.boolValue ? "enabled=1" : "enabled=0");
+    } else if ([cmd isEqualToString:@"captureIMU"]) {
+        // {"cmd":"captureIMU","path":"/abs/file","seconds":20}
+        NSString *path = command[@"path"];
+        NSNumber *seconds = command[@"seconds"];
+        if (![path isKindOfClass:[NSString class]] || !path.isAbsolutePath) return;
+        if (g_captureFile) { fclose(g_captureFile); g_captureFile = nullptr; }
+        const double duration = [seconds isKindOfClass:[NSNumber class]]
+            ? std::clamp(seconds.doubleValue, 1.0, 300.0) : 20.0;
+        g_captureFile = fopen(path.fileSystemRepresentation, "w");
+        if (!g_captureFile) {
+            emitDaemonEvent("captureIMU", "failed to open capture file");
+            return;
+        }
+        g_captureEndNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)(duration * 1.0e9);
+        emitDaemonEvent("captureIMU", [[NSString stringWithFormat:@"capturing %.0fs to %@", duration, path] UTF8String]);
     } else if ([cmd isEqualToString:@"calibrateGyro"]) {
         if (!g_mouseEmitter) return;
         [g_mouseEmitter requestGyroCalibration];
@@ -627,6 +700,22 @@ static void applyControlCommand(NSDictionary *command) {
         g_mouseEmitter.gyroActivationBinding2 = slot2;
         g_mouseEmitter.gyroActivationBinding3 = slot3;
         emitDaemonEvent("gyroActivation", "applied=1");
+    } else if ([cmd isEqualToString:@"setStickSettings"]) {
+        NSNumber *deadzone = command[@"deadzone"];
+        NSNumber *sensitivity = command[@"sensitivity"];
+        if (![deadzone isKindOfClass:[NSNumber class]] || ![sensitivity isKindOfClass:[NSNumber class]]) return;
+        SetStickTuning(deadzone.floatValue, sensitivity.floatValue);
+        emitDaemonEvent("stickSettings",
+                        [[NSString stringWithFormat:@"deadzone=%.2f sensitivity=%.2f",
+                          GetStickDeadzone(), GetStickSensitivity()] UTF8String]);
+    } else if ([cmd isEqualToString:@"calibrateSticks"]) {
+        ResetStickCalibration();
+        g_gamepadResendNeeded = true;
+        emitDaemonEvent("stickCalibration", "Recentering: leave both sticks untouched for a moment");
+    } else if ([cmd isEqualToString:@"setAutoReconnect"]) {
+        NSNumber *value = command[@"value"];
+        if (![value isKindOfClass:[NSNumber class]] || !g_bleManager) return;
+        [g_bleManager setAutoReconnectEnabled:value.boolValue];
     } else if ([cmd isEqualToString:@"setSDLOnlyMode"]) {
         NSNumber *value = command[@"value"];
         if (![value isKindOfClass:[NSNumber class]]) return;
@@ -759,6 +848,33 @@ static void pollRumbleReport() {
                           highFrequency:report.highFrequency];
 }
 
+// Runs on the 60 Hz timer. Notices a driver connection that came up late or
+// was reopened, tells the GUI, and emits a heartbeat the GUI uses to tell a
+// live daemon from a hung one.
+static void superviseDriverAndHeartbeat() {
+    if (g_driverClient) {
+        const NSUInteger generation = g_driverClient.connectionGeneration;
+        if (generation != g_lastDriverGeneration) {
+            const bool firstConnection = (g_lastDriverGeneration == 0);
+            g_lastDriverGeneration = generation;
+            g_gamepadResendNeeded = true;
+            emitDaemonEvent("driverReady",
+                            firstConnection ? "Connected to VirtualJoyConDriver"
+                                            : "Reconnected to VirtualJoyConDriver");
+        }
+    }
+
+    if (++g_heartbeatTicks % 300 == 0) {   // every 5 s
+        const uint64_t dropped = g_jsonStream.droppedLines();
+        char detail[160];
+        snprintf(detail, sizeof(detail), "packets=%u driver=%d droppedLines=%llu",
+                 g_state.packetCount,
+                 (g_driverClient && g_driverClient.isRunning) ? 1 : 0,
+                 (unsigned long long)dropped);
+        emitDaemonEvent("heartbeat", detail);
+    }
+}
+
 static void sendSDLOnlyKeepalive() {
     if (!g_sdlOnlyMode || !g_enableGamepad || !g_driverClient || !g_haveLastGamepadReport) {
         return;
@@ -780,6 +896,9 @@ static void startRumblePolling() {
     dispatch_source_set_event_handler(g_rumblePollTimer, ^{
         pollRumbleReport();
         sendSDLOnlyKeepalive();
+        superviseDriverAndHeartbeat();
+        // Push out any event lines that were queued while the GUI was behind.
+        flushJSONQueue();
     });
     dispatch_resume(g_rumblePollTimer);
 }
@@ -912,6 +1031,12 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
     const char *gyroActivationSlot2 = g_mouseEmitter ? [g_mouseEmitter.gyroActivationBinding2 UTF8String] : "none";
     const char *gyroActivationSlot3 = g_mouseEmitter ? [g_mouseEmitter.gyroActivationBinding3 UTF8String] : "none";
 
+    StickData outputRightStick = g_state.rightStick;
+    if (g_enableGamepad && g_haveLastGamepadReport) {
+        outputRightStick.x = g_lastGamepadReport.stickRX;
+        outputRightStick.y = g_lastGamepadReport.stickRY;
+    }
+
     std::ostringstream out;
     out << "{"
         << "\"event\":\"state\","
@@ -927,6 +1052,11 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
         << "\"leftStickY\":" << g_state.leftStick.y << ","
         << "\"rightStickX\":" << g_state.rightStick.x << ","
         << "\"rightStickY\":" << g_state.rightStick.y << ","
+        // What the virtual gamepad actually received for the right stick:
+        // the physical stick plus any gyro contribution. The UI's Combined
+        // Output card shows this, so gyro-to-stick aiming is visible there.
+        << "\"outputRightStickX\":" << outputRightStick.x << ","
+        << "\"outputRightStickY\":" << outputRightStick.y << ","
         << "\"gyroX\":" << sideMotion.gyroX << ","
         << "\"gyroY\":" << sideMotion.gyroY << ","
         << "\"gyroZ\":" << sideMotion.gyroZ << ","
@@ -965,10 +1095,11 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
         << "\"gyroActivationSlot2\":\"" << gyroActivationSlot2 << "\","
         << "\"gyroActivationSlot3\":\"" << gyroActivationSlot3 << "\""
         << "}";
-    emitJSONLine(out.str());
+    emitJSONLine(out.str(), /*droppable=*/true);
 }
 
 void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
+    capturePacketIfActive(buffer, side);
     g_state.packetCount++;
     g_state.lastSide = side;
     g_state.isLeftJoyCon = (side == JoyConSide::Left);
@@ -1033,7 +1164,11 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
         [g_mouseEmitter processGyroMotion:sideMotion
                                     side:side
                              buttonState:sideButtons
-                            stickReading:gyroStick];
+                            stickReading:gyroStick
+                            deviceMillis:(buffer.size() >= 4
+                                ? (uint32_t)buffer[0] | ((uint32_t)buffer[1] << 8)
+                                  | ((uint32_t)buffer[2] << 16) | ((uint32_t)buffer[3] << 24)
+                                : 0)];
     }
     g_state.battery = DecodeBattery(buffer);
     if (side == JoyConSide::Left) {
@@ -1136,6 +1271,7 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
             triggerRForReport = 0;
         }
 
+        const StickData physicalRightStick = rightStickForReport;
         if (g_mouseEmitter) {
             rightStickForReport =
                 [g_mouseEmitter composeGyroRightStickWithPhysical:rightStickForReport];
@@ -1171,9 +1307,8 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
         // press event rather than a held state — causing R1/ZR/face
         // buttons to appear to fire repeatedly while held.
         static JoyConReportData lastSentReport = {};
-        static bool firstReport = true;
-        bool reportChanged = firstReport
-            || report.buttons  != lastSentReport.buttons
+        bool inputChanged =
+               report.buttons  != lastSentReport.buttons
             || report.dpad     != lastSentReport.dpad
             || report.stickLX  != lastSentReport.stickLX
             || report.stickLY  != lastSentReport.stickLY
@@ -1181,15 +1316,56 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
             || report.stickRY  != lastSentReport.stickRY
             || report.triggerL != lastSentReport.triggerL
             || report.triggerR != lastSentReport.triggerR;
+        bool reportChanged = inputChanged || g_gamepadResendNeeded;
 
         if (reportChanged) {
-            lastSentReport = report;
-            firstReport = false;
-            [g_driverClient postGamepadReport:report];
+            // Only remember the report as sent if the driver took it. A
+            // failed post used to be recorded as sent, so a button could
+            // stay stuck (or never register) until the state changed again.
+            if ([g_driverClient postGamepadReport:report]) {
+                lastSentReport = report;
+                g_gamepadResendNeeded = false;
+            } else {
+                g_gamepadResendNeeded = true;
+            }
+            if (inputChanged) {
+                [g_driverClient declareUserActivity];
+            }
         }
 
         if (reportChanged) {
             traceRightStickTransmit(g_state.packetCount, side, report);
+        }
+
+        // [GYRO] One line per packet while gyro aiming is selected: the ZL bit
+        // exactly as the left Joy-Con last sent it, whether activation counts
+        // it as held, the gyro's own stick contribution, the physical right
+        // stick, and what went to the driver. Separates "L2 really dropped",
+        // "activation misread it" and "gyro leaked without L2".
+        if (g_debugInput && g_mouseEmitter
+            && g_mouseEmitter.pointerMethod == PointerMethodGyro) {
+            const GyroDebugState gyro = [g_mouseEmitter gyroDebugState];
+            // Decoded IMU of the packet's own Joy-Con: deg/s with the current
+            // scale, and accel in G. Rotating the Joy-Con moves gravity in
+            // the accel reading, which pins down the true gyro scale.
+            const MotionData &imu = side == JoyConSide::Right ? g_state.motionRight : g_state.motionLeft;
+            debugInputLog(
+                    "[GYRO] t=%.3f pkt=%c rawZL=%d held=%llx enabled=%d active=%d cal=%d "
+                    "gyro=(%+.3f,%+.3f) phys=(%6d,%6d) sent=(%6d,%6d) posted=%d "
+                    "imu=(%+.3f,%+.3f,%+.3f|%+.4f,%+.4f,%+.4f)\n",
+                    CFAbsoluteTimeGetCurrent(),
+                    side == JoyConSide::Right ? 'R' : 'L',
+                    (g_state.leftButtons & 0x000080) ? 1 : 0,
+                    (unsigned long long)gyro.pressedBindings,
+                    gyro.aimingEnabled ? 1 : 0,
+                    gyro.outputActive ? 1 : 0,
+                    gyro.calibrating ? 1 : 0,
+                    gyro.gyroStickX, gyro.gyroStickY,
+                    physicalRightStick.x, physicalRightStick.y,
+                    report.stickRX, report.stickRY,
+                    reportChanged ? 1 : 0,
+                    imu.gyroX, imu.gyroY, imu.gyroZ,
+                    imu.accelX, imu.accelY, imu.accelZ);
         }
 
         // [HID-TX] Fires only when we actually sent a new report (same
@@ -1229,32 +1405,72 @@ void printUsage() {
     std::cout << "╚════════════════════════════════════════════════════════╝\n\n";
 }
 
+// Set on the main queue by the SIGTERM/SIGINT handler; main()'s run loop
+// checks it after every pass.
+static bool g_shutdownRequested = false;
+static pid_t g_parentPid = 0;
+
+// Disconnects the Joy-Cons and the virtual gamepad, then lets main()'s run
+// loop exit. Runs on the main queue; safe to call more than once.
+static void requestShutdown(const char *reason) {
+    if (g_shutdownRequested) return;
+    std::cout << "\n[Daemon] Shutdown requested (" << reason << "). Disconnecting Joy-Cons...\n";
+    emitDaemonEvent("shutdownRequested", reason);
+    if (g_rumblePollTimer) {
+        dispatch_source_cancel(g_rumblePollTimer);
+        g_rumblePollTimer = nullptr;
+    }
+    if (g_bleManager) {
+        [g_bleManager setRumbleLowFrequency:0 highFrequency:0];
+        [g_bleManager disconnect];
+    }
+    if (g_driverClient) {
+        [g_driverClient stop];
+    }
+    g_shutdownRequested = true;
+    CFRunLoopStop(CFRunLoopGetMain());
+}
+
+static NSMutableArray *g_shutdownSources = nil;
+
+static void retainShutdownSource(dispatch_source_t source) {
+    if (!g_shutdownSources) {
+        g_shutdownSources = [NSMutableArray array];
+    }
+    [g_shutdownSources addObject:source];
+}
+
 static void installShutdownHandler(int signalNumber) {
     signal(signalNumber, SIG_IGN);
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, signalNumber, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(source, ^{
-        std::cout << "\n[Daemon] Shutdown requested. Disconnecting Joy-Cons...\n";
-        emitDaemonEvent("shutdownRequested", "signal received");
-        if (g_rumblePollTimer) {
-            dispatch_source_cancel(g_rumblePollTimer);
-            g_rumblePollTimer = nullptr;
-        }
-        if (g_bleManager) {
-            [g_bleManager setRumbleLowFrequency:0 highFrequency:0];
-            [g_bleManager disconnect];
-        }
-        if (g_driverClient) {
-            [g_driverClient stop];
-        }
-        CFRunLoopStop(CFRunLoopGetMain());
+        requestShutdown("signal received");
     });
     dispatch_resume(source);
+    retainShutdownSource(source);
+}
 
-    static NSMutableArray *sources = nil;
-    if (!sources) {
-        sources = [NSMutableArray array];
+// The GUI launches the daemon through Launch Services, so the daemon is not
+// its child and outlived it whenever the GUI quit, crashed or was force-quit,
+// holding both Joy-Cons. Watch the GUI's pid and shut down when it goes.
+static void watchParentProcess(pid_t parentPid) {
+    if (parentPid <= 0) return;
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)parentPid,
+                                                      DISPATCH_PROC_EXIT, dispatch_get_main_queue());
+    if (!source) {
+        // The pid is already gone (or invalid): the GUI is not there.
+        dispatch_async(dispatch_get_main_queue(), ^{ requestShutdown("app not running"); });
+        return;
     }
-    [sources addObject:source];
+    dispatch_source_set_event_handler(source, ^{
+        requestShutdown("app exited");
+    });
+    dispatch_resume(source);
+    retainShutdownSource(source);
+    // Covers the GUI exiting between launching us and the source arming.
+    if (kill(parentPid, 0) != 0 && errno == ESRCH) {
+        dispatch_async(dispatch_get_main_queue(), ^{ requestShutdown("app exited"); });
+    }
 }
 
 int main(int argc, const char * argv[]) {
@@ -1268,16 +1484,16 @@ int main(int argc, const char * argv[]) {
                 g_jsonFileRequested = true;
                 const char *jsonPath = argv[++i];
                 g_jsonOutputPath = [NSString stringWithUTF8String:jsonPath];
-                g_jsonFile = fopen(jsonPath, "a");
-                if (g_jsonFile) {
-                    setvbuf(g_jsonFile, nullptr, _IOLBF, 0);
-                }
+                g_jsonStream.setPath(jsonPath);
             }
             else if (arg == "--control-file" && i + 1 < argc) {
                 // Path must come from the GUI, which creates the file inside
                 // Application Support/JoyCon2Mac and passes the same path we
                 // pass to --json-file. Store for post-init wiring.
                 g_controlFilePath = [NSString stringWithUTF8String:argv[++i]];
+            }
+            else if (arg == "--parent-pid" && i + 1 < argc) {
+                g_parentPid = (pid_t)atoi(argv[++i]);
             }
             else if (arg == "-h" || arg == "--help") { printUsage(); return 0; }
             else if (arg == "--no-gamepad") g_enableGamepad = false;
@@ -1287,6 +1503,16 @@ int main(int argc, const char * argv[]) {
         }
 
         signal(SIGPIPE, SIG_IGN);
+
+        // This helper is a background-only app, so macOS will App Nap it:
+        // timers get coalesced and the process is deprioritised, which shows
+        // up as input that lags or never lands after the machine has sat
+        // idle. Declare the work latency-critical for the life of the
+        // process. Idle system sleep is still allowed.
+        g_inputActivity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep
+                                      | NSActivityLatencyCritical)
+                              reason:@"Forwarding Joy-Con input to the virtual HID device"];
         if (g_debugInput && g_jsonOutputPath) {
             NSString *traceNSPath = [[g_jsonOutputPath stringByDeletingLastPathComponent]
                                       stringByAppendingPathComponent:@"input-trace.log"];
@@ -1315,13 +1541,18 @@ int main(int argc, const char * argv[]) {
         g_driverClient = [[DriverKitClient alloc] init];
         if ([g_driverClient startWithSDLOnlyMode:g_sdlOnlyMode ? YES : NO]) {
             std::cout << "✓ Connected to DriverKit Extension\n";
-            emitDaemonEvent("driverReady", "Connected to VirtualJoyConDriver");
             applySDLOnlyMode(g_sdlOnlyMode);
+            // "driverReady" is emitted by superviseDriverAndHeartbeat().
         } else {
-            std::cout << "✗ Failed to connect to DriverKit Extension\n";
-            emitDaemonEvent("driverMissing", "VirtualJoyConDriver not loaded; HID mouse output unavailable");
+            std::cout << "✗ DriverKit Extension not available yet; will keep retrying\n";
+            emitDaemonEvent("driverMissing", "VirtualJoyConDriver not loaded yet; retrying every second");
         }
         g_mouseEmitter = [[MouseEmitter alloc] initWithDriverClient:g_driverClient];
+        if (g_jsonOutputPath) {
+            [g_mouseEmitter loadGyroCalibrationFromPath:
+                [[g_jsonOutputPath stringByDeletingLastPathComponent]
+                    stringByAppendingPathComponent:@"gyro-calibration.txt"]];
+        }
 
         // Now that g_mouseEmitter + g_bleManager exist, hook up the GUI
         // control channel if a path was passed. Polls at 10 Hz on the main
@@ -1341,9 +1572,23 @@ int main(int argc, const char * argv[]) {
         startRumblePolling();
         installShutdownHandler(SIGTERM);
         installShutdownHandler(SIGINT);
+        watchParentProcess(g_parentPid);
         
         std::cout << "Waiting for Bluetooth to power on...\n";
-        [[NSRunLoop currentRunLoop] run];
+        // -[NSRunLoop run] never returns: CFRunLoopStop only ends the current
+        // pass and it starts another, so SIGTERM disconnected the Joy-Cons but
+        // left the process alive until something sent SIGKILL. Run one pass
+        // at a time and leave once the shutdown handler sets the flag. The
+        // port keeps the loop from returning at once if no other source is
+        // attached yet.
+        NSPort *keepAlivePort = [NSMachPort port];
+        [[NSRunLoop currentRunLoop] addPort:keepAlivePort forMode:NSDefaultRunLoopMode];
+        while (!g_shutdownRequested) {
+            @autoreleasepool {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate distantFuture]];
+            }
+        }
         
         if (g_rumblePollTimer) {
             dispatch_source_cancel(g_rumblePollTimer);
@@ -1353,10 +1598,8 @@ int main(int argc, const char * argv[]) {
             [g_driverClient stop];
         }
         emitDaemonEvent("exiting", "run loop stopped");
-        if (g_jsonFile) {
-            fclose(g_jsonFile);
-            g_jsonFile = nullptr;
-        }
+        flushJSONQueue();
+        g_jsonStream.close();
         if (g_debugInputFile) {
             fclose(g_debugInputFile);
             g_debugInputFile = nullptr;

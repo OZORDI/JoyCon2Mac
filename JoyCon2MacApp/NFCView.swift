@@ -2,7 +2,8 @@ import SwiftUI
 
 struct NFCView: View {
     @EnvironmentObject var daemonBridge: DaemonBridge
-    @State private var isScanning = false
+    @Environment(\.isActivePane) private var isActivePane
+    private var isScanning: Bool { daemonBridge.isScanningNFC }
     @State private var selectedTagID: String?
 
     private var selectedTag: NFCTag? {
@@ -11,170 +12,34 @@ struct NFCView: View {
     }
     
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                // Header
-                HStack {
-                    Text("NFC Reader")
-                        .font(.title)
-                        .fontWeight(.bold)
-                    
-                    Spacer()
-                    
-                    Button(action: {
-                        isScanning.toggle()
-                        if isScanning {
-                            daemonBridge.scanNFC()
-                        } else {
-                            daemonBridge.stopNFC()
-                        }
-                    }) {
-                        HStack {
-                            Image(systemName: isScanning ? "stop.circle.fill" : "wave.3.right.circle.fill")
-                            Text(isScanning ? "Stop Scanning" : "Scan for Tags")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                }
-                
-                Divider()
-                
-                // Scanning indicator
-                if isScanning {
-                    HStack {
-                        ProgressView()
-                            .scaleEffect(0.8)
-                        
-                        Text("Scanning for NFC tags...")
-                            .foregroundColor(.secondary)
-                        
-                        Spacer()
-                    }
-                    .padding()
-                    .background(Color.blue.opacity(0.1))
-                    .cornerRadius(8)
-                }
-                
-                // Tag list
-                if daemonBridge.nfcTags.isEmpty {
-                    VStack(spacing: 20) {
-                        Image(systemName: "wave.3.right")
-                            .font(.system(size: 64))
-                            .foregroundColor(.secondary)
-                        
-                        Text("No NFC Tags Found")
-                            .font(.title2)
-                            .fontWeight(.semibold)
-                        
-                        Text("Hold an NFC tag near the right Joy-Con stick and click Scan")
-                            .font(.body)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 60)
-                } else {
-                    VStack(alignment: .leading, spacing: 16) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("Detected Tags")
-                                .font(.headline)
-                            Text("\(daemonBridge.nfcTags.count) unique")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Spacer()
-                        }
-                        
-                        ForEach(daemonBridge.nfcTags) { tag in
-                            NFCTagCard(tag: tag, isSelected: selectedTag?.id == tag.id)
-                                .onTapGesture {
-                                    selectedTagID = tag.id
-                                }
-                        }
+        Group {
+            if daemonBridge.nfcTags.isEmpty {
+                EmptyState("No NFC Tags Found",
+                           systemImage: "wave.3.right",
+                           message: "Hold an NFC tag near the right Joy-Con stick, then scan.") {
+                    if !isScanning {
+                        Button("Scan for Tags") { setScanning(true) }
                     }
                 }
-                
-                // Tag details
-                if let tag = selectedTag {
-                    Divider()
-                    
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text("Tag Details")
-                            .font(.headline)
-                        
-                        VStack(alignment: .leading, spacing: 12) {
-                            DetailRow(label: "UID", value: tag.uid)
-                            DetailRow(label: "Type", value: tag.type)
-                            DetailRow(label: "Status", value: tag.readMessage)
-                            DetailRow(label: "Size", value: "\(tag.data.count) bytes")
-                            DetailRow(label: "Taps", value: "\(tag.scanCount)")
-                            DetailRow(label: "First Seen", value: formatDate(tag.firstSeen))
-                            DetailRow(label: "Last Seen", value: formatDate(tag.lastSeen))
-                        }
-                        .padding()
-                        .background(Color(NSColor.controlBackgroundColor))
-                        .cornerRadius(8)
-
-                        if !tag.decodedRecords.isEmpty {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Decoded Data")
-                                    .font(.subheadline)
-                                    .fontWeight(.semibold)
-
-                                ForEach(tag.decodedRecords) { record in
-                                    DecodedRecordRow(record: record)
-                                }
-                            }
-                        } else if tag.readStatus == 2 {
-                            Text("The Joy-Con detected this tag, but its Amiibo reader rejected the tag format before exposing memory. Generic NDEF data is not available through this read profile.")
-                                .font(.caption)
-                                .foregroundColor(.orange)
-                        } else if tag.readStatus == 0 {
-                            Text("Waiting for the Joy-Con to finish reading the tag.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        } else {
-                            Text("No URL, text, or NDEF record was present in the completed tag memory.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        // Hex dump
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Data (Hex)")
-                                .font(.subheadline)
-                                .fontWeight(.semibold)
-                            
-                            ScrollView(.horizontal) {
-                                Text(tag.data.map { String(format: "%02X", $0) }.joined(separator: " "))
-                                    .font(.system(.caption, design: .monospaced))
-                                    .padding(8)
-                                    .background(Color(NSColor.textBackgroundColor))
-                                    .cornerRadius(4)
-                            }
-                        }
-                        
-                        // Actions
-                        HStack(spacing: 12) {
-                            Button("Copy UID") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(tag.uid, forType: .string)
-                            }
-                            .buttonStyle(.bordered)
-                            
-                            Button("Export Data") {
-                                exportTagData(tag)
-                            }
-                            .buttonStyle(.bordered)
-                            
-                            Spacer()
-                        }
+            } else {
+                DetailPage {
+                    tagList
+                    if let tag = selectedTag {
+                        tagDetails(tag)
                     }
                 }
-                
-                Spacer()
             }
-            .padding()
         }
+        // The scanning indicator floats above whatever the pane is showing,
+        // so it is a glass capsule; the tag list scrolls underneath it.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if isScanning {
+                scanningBar
+                    .padding(.bottom, 16)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
+        .animation(.smooth(duration: 0.25), value: isScanning)
         .onChange(of: daemonBridge.nfcTags.first?.id) { newValue in
             if selectedTagID == nil {
                 selectedTagID = newValue
@@ -183,14 +48,121 @@ struct NFCView: View {
         .onChange(of: daemonBridge.nfcTags.first?.lastSeen) { _ in
             selectedTagID = daemonBridge.nfcTags.first?.id
         }
+        .onChange(of: isActivePane) { active in
+            // The pane is kept alive when hidden, so leaving it no longer
+            // triggers onDisappear. Stop scanning here instead.
+            if !active && isScanning {
+                setScanning(false)
+            }
+        }
         .onDisappear {
-            if isScanning {
-                isScanning = false
-                daemonBridge.stopNFC()
+            setScanning(false)
+        }
+    }
+
+    private func setScanning(_ scanning: Bool) {
+        daemonBridge.setNFCScanning(scanning)
+    }
+
+    private var scanningBar: some View {
+        GlassGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning for NFC tags…")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .floatingGlass()
+
+                Button("Stop") { setScanning(false) }
+                    .glassButton()
+                    .controlSize(.large)
             }
         }
     }
-    
+
+    private var tagList: some View {
+        Card("Detected Tags") {
+            Text("\(daemonBridge.nfcTags.count) unique")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } content: {
+            VStack(spacing: 6) {
+                ForEach(daemonBridge.nfcTags) { tag in
+                    NFCTagCard(tag: tag, isSelected: selectedTag?.id == tag.id)
+                        .onTapGesture {
+                            selectedTagID = tag.id
+                        }
+                }
+            }
+        }
+    }
+
+    private func tagDetails(_ tag: NFCTag) -> some View {
+        Card("Tag Details") {
+            HStack(spacing: 8) {
+                Button("Copy UID") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(tag.uid, forType: .string)
+                }
+                Button("Export Data") {
+                    exportTagData(tag)
+                }
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: 8) {
+                DetailRow(label: "UID", value: tag.uid)
+                DetailRow(label: "Type", value: tag.type)
+                DetailRow(label: "Status", value: tag.readMessage)
+                DetailRow(label: "Size", value: "\(tag.data.count) bytes")
+                DetailRow(label: "Taps", value: "\(tag.scanCount)")
+                DetailRow(label: "First Seen", value: formatDate(tag.firstSeen))
+                DetailRow(label: "Last Seen", value: formatDate(tag.lastSeen))
+            }
+
+            Divider()
+
+            if !tag.decodedRecords.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Decoded Data")
+                        .font(.subheadline.weight(.semibold))
+
+                    ForEach(tag.decodedRecords) { record in
+                        DecodedRecordRow(record: record)
+                    }
+                }
+            } else if tag.readStatus == 2 {
+                Text("The Joy-Con detected this tag, but its Amiibo reader rejected the tag format before exposing memory. Generic NDEF data is not available through this read profile.")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            } else if tag.readStatus == 0 {
+                Text("Waiting for the Joy-Con to finish reading the tag.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No URL, text, or NDEF record was present in the completed tag memory.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Data (Hex)")
+                    .font(.subheadline.weight(.semibold))
+
+                ScrollView(.horizontal) {
+                    Text(tag.data.map { String(format: "%02X", $0) }.joined(separator: " "))
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(10)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .well()
+            }
+        }
+    }
+
     func formatDate(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
@@ -233,7 +205,8 @@ struct NFCTagCard: View {
         HStack(spacing: 16) {
             Image(systemName: "wave.3.right.circle.fill")
                 .font(.title)
-                .foregroundColor(.blue)
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(Color.accentColor)
             
             VStack(alignment: .leading, spacing: 4) {
                 Text(tag.type)
@@ -268,18 +241,14 @@ struct NFCTagCard: View {
                     .foregroundColor(.secondary)
             }
             
-            if isSelected {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundColor(.blue)
-            }
         }
-        .padding()
-        .background((isSelected || isFresh) ? Color.blue.opacity(isFresh ? 0.16 : 0.1) : Color(NSColor.controlBackgroundColor))
-        .cornerRadius(8)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(isSelected || isFresh ? Color.blue : Color.clear, lineWidth: 2)
-        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .background((isSelected || isFresh)
+                        ? Color.accentColor.opacity(isFresh ? 0.24 : 0.14)
+                        : Color.primary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: Layout.wellRadius, style: .continuous))
         .animation(.easeOut(duration: 0.18), value: isFresh)
         .animation(.easeOut(duration: 0.18), value: isSelected)
         .onChange(of: tag.scanCount) { _ in
@@ -327,18 +296,15 @@ struct DecodedRecordRow: View {
                 Button("Open") {
                     NSWorkspace.shared.open(url)
                 }
-                .buttonStyle(.bordered)
             }
 
             Button("Copy") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(record.value, forType: .string)
             }
-            .buttonStyle(.bordered)
         }
         .padding(10)
-        .background(Color(NSColor.controlBackgroundColor))
-        .cornerRadius(8)
+        .well()
     }
 }
 
@@ -349,12 +315,11 @@ struct DetailRow: View {
     var body: some View {
         HStack {
             Text(label)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .frame(width: 80, alignment: .leading)
+                .foregroundStyle(.secondary)
+                .frame(width: 90, alignment: .leading)
             
             Text(value)
-                .font(.body)
+                .monospacedDigit()
                 .textSelection(.enabled)
             
             Spacer()

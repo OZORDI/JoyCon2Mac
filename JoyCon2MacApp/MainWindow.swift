@@ -22,121 +22,141 @@ private enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
+/// The window is a standard sidebar + detail split view. The sidebar and the
+/// toolbar are system components, so they pick up Liquid Glass on their own;
+/// nothing here paints a background behind either of them.
 struct MainWindow: View {
     @EnvironmentObject var daemonBridge: DaemonBridge
-    @State private var selectedSection: AppSection = .controllers
+    @State private var selection: AppSection? = .controllers
+    // Panes that have been built. A pane is built once and then kept: see
+    // `detail`.
+    @State private var loadedSections: Set<AppSection> = []
+
+    private var selectedSection: AppSection {
+        selection ?? .controllers
+    }
 
     var body: some View {
-        HStack(spacing: 0) {
+        NavigationSplitView {
             sidebar
-
-            Divider()
-
-            VStack(spacing: 0) {
-                topBar
-                Divider()
-                content
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .background(Color(NSColor.windowBackgroundColor))
+        } detail: {
+            detail
+                .navigationTitle(selectedSection.rawValue)
+                .navigationSubtitle(statusSubtitle)
+                // The toolbar always holds the same two items. The second
+                // one changes its contents with the pane; adding and removing
+                // toolbar items on every switch was a large part of the lag.
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        daemonButton
+                    }
+                    ToolbarGroupSpacer()
+                    ToolbarItem {
+                        PaneActions(section: selectedSection,
+                                    daemonBridge: daemonBridge,
+                                    overview: daemonBridge.overviewStore)
+                    }
+                }
         }
-        .frame(minWidth: 960, minHeight: 640)
+        .frame(minWidth: 900, minHeight: 600)
+        .task {
+            // Build the remaining panes one at a time while the window is
+            // idle, so the first visit to each is as quick as a return visit.
+            for section in AppSection.allCases {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                loadedSections.insert(section)
+            }
+        }
+    }
+
+    /// Every pane that has been built stays in the hierarchy and only the
+    /// selected one is shown. Switching is then a visibility change instead
+    /// of tearing one pane down and constructing the next, which was costing
+    /// 100 ms or more per click.
+    private var detail: some View {
+        ZStack {
+            ForEach(AppSection.allCases) { section in
+                if section == selectedSection || loadedSections.contains(section) {
+                    let isActive = section == selectedSection
+                    pane(for: section)
+                        // Live panes stop redrawing while this is false.
+                        .environment(\.isActivePane, isActive)
+                        .opacity(isActive ? 1 : 0)
+                        .allowsHitTesting(isActive)
+                        .accessibilityHidden(!isActive)
+                }
+            }
+        }
+        .onChange(of: selection) { newValue in
+            if let newValue {
+                loadedSections.insert(newValue)
+            }
+        }
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "gamecontroller.fill")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundColor(.accentColor)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("JoyCon2Mac")
-                        .font(.headline)
-                    Text("Local Driver")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+        List(selection: $selection) {
+            Section("Devices") {
+                row(.controllers, badge: daemonBridge.connectedControllerCount)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
 
-            VStack(spacing: 4) {
-                ForEach(AppSection.allCases) { section in
-                    Button {
-                        selectedSection = section
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: section.icon)
-                                .frame(width: 20)
-                            Text(section.rawValue)
-                            Spacer()
-                        }
-                        .font(.system(size: 14, weight: selectedSection == section ? .semibold : .regular))
-                        .foregroundColor(selectedSection == section ? .primary : .secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(selectedSection == section ? Color.accentColor.opacity(0.16) : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+            Section("Input") {
+                row(.gamepad)
+                row(.mouse)
+                row(.gyro)
+                row(.nfc)
             }
-            .padding(.horizontal, 8)
 
-            Spacer()
-
-            VStack(alignment: .leading, spacing: 8) {
-                statusRow(
-                    title: daemonBridge.isDaemonRunning ? "Daemon running" : "Daemon stopped",
-                    color: daemonBridge.isDaemonRunning ? .green : .red
-                )
-                statusRow(
-                    title: "\(connectedControllerCount) active controller\(connectedControllerCount == 1 ? "" : "s")",
-                    color: connectedControllerCount == 0 ? .secondary : .accentColor
-                )
+            Section("App") {
+                row(.settings)
             }
-            .padding(12)
         }
-        .frame(width: 190)
-        .compatGlassPanel(cornerRadius: 0)
+        .listStyle(.sidebar)
+        .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
     }
 
-    private var topBar: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(selectedSection.rawValue)
-                    .font(.title2)
-                    .fontWeight(.semibold)
-                Text(sectionSubtitle)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-
-            Spacer()
-
-            Button {
-                daemonBridge.isDaemonRunning ? daemonBridge.stopDaemon() : daemonBridge.startDaemon()
-            } label: {
-                Label(daemonBridge.isDaemonRunning ? "Stop" : "Start",
-                      systemImage: daemonBridge.isDaemonRunning ? "stop.fill" : "play.fill")
-            }
-            .compatGlassButton()
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
-        .compatGlassPanel(cornerRadius: 0)
+    // `.tag` has to be the outermost modifier on a row. With `.badge` applied
+    // after it, the list no longer saw the row as selectable, so clicking
+    // Controllers did nothing.
+    private func row(_ section: AppSection, badge: Int = 0) -> some View {
+        Label(section.rawValue, systemImage: section.icon)
+            .badge(badge)
+            .tag(section)
     }
 
-    private var connectedControllerCount: Int {
-        daemonBridge.connectedControllerCount
+    /// Global daemon switch. A toggle rather than a Start/Stop button so its
+    /// label never collides with a pane's own "Stop" action. The power glyph
+    /// is drawn heavier than the title so it holds up against the tinted glass.
+    private var daemonButton: some View {
+        Toggle(isOn: Binding(
+            get: { daemonBridge.isDaemonRunning },
+            set: { $0 ? daemonBridge.startDaemon() : daemonBridge.stopDaemon() }
+        )) {
+            Label {
+                Text("Daemon")
+            } icon: {
+                Image(systemName: "power")
+                    .fontWeight(.bold)
+            }
+        }
+        .toggleStyle(.button)
+        .labelStyle(.toolbarButton)
+        .help(daemonBridge.isDaemonRunning ? "Stop the JoyCon2Mac daemon" : "Start the JoyCon2Mac daemon")
+    }
+
+    private var statusSubtitle: String {
+        guard daemonBridge.isDaemonRunning else { return "Daemon stopped" }
+        let count = daemonBridge.connectedControllerCount
+        switch count {
+        case 0: return "Scanning for controllers"
+        case 1: return "1 controller connected"
+        default: return "\(count) controllers connected"
+        }
     }
 
     @ViewBuilder
-    private var content: some View {
-        switch selectedSection {
+    private func pane(for section: AppSection) -> some View {
+        switch section {
         case .controllers:
             ControllersView()
         case .gamepad:
@@ -151,27 +171,108 @@ struct MainWindow: View {
             SettingsView()
         }
     }
+}
 
-    private var sectionSubtitle: String {
-        switch selectedSection {
-        case .controllers: return "Bluetooth connection, battery, and packet status"
-        case .gamepad: return "Combined HID gamepad report"
-        case .mouse: return "Optical and free-air gyro pointer output"
-        case .gyro: return "IMU motion telemetry"
-        case .nfc: return "Vendor NFC report stream"
-        case .settings: return "Driver and app preferences"
+// MARK: - Toolbar actions for the visible pane
+
+/// The contents of the one toolbar item that follows the visible pane. Every
+/// pane supplies an action, so the item is never empty and the toolbar's
+/// structure never changes.
+private struct PaneActions: View {
+    let section: AppSection
+    @ObservedObject var daemonBridge: DaemonBridge
+    @ObservedObject var overview: ControllerOverviewStore
+    @AppStorage("gyro.showRawValues") private var showRawValues = false
+    @AppStorage("gyro.invertRightAxes") private var invertRightAxes = false
+
+    var body: some View {
+        switch section {
+        case .controllers:
+            Button {
+                daemonBridge.restartDaemon()
+            } label: {
+                Label("Restart Scan", systemImage: "arrow.clockwise")
+            }
+            .labelStyle(.toolbarButton)
+            .help("Restart the daemon and scan for controllers again")
+
+        case .mouse:
+            mouseAction
+
+        case .gyro:
+            Menu {
+                Toggle("Show Raw Values", isOn: $showRawValues)
+                Toggle("Invert Right Axes", isOn: $invertRightAxes)
+            } label: {
+                Label("View Options", systemImage: "slider.horizontal.3")
+            }
+            .labelStyle(.toolbarButton)
+            .help("Motion view options. Only invert the right Joy-Con's Y and Z axes if it tilts opposite the left when both are held the same way.")
+
+        case .nfc:
+            Toggle(isOn: Binding(
+                get: { daemonBridge.isScanningNFC },
+                set: { daemonBridge.setNFCScanning($0) }
+            )) {
+                Label("Scan", systemImage: "wave.3.right")
+            }
+            .toggleStyle(.button)
+            .labelStyle(.toolbarButton)
+            .help(daemonBridge.isScanningNFC
+                  ? "Stop scanning for NFC tags"
+                  : "Scan for NFC tags with the right Joy-Con")
+
+        case .gamepad:
+            findMenu
+
+        case .settings:
+            Button {
+                LogsWindow.show(daemonBridge: daemonBridge)
+            } label: {
+                Label("View Logs", systemImage: "text.alignleft")
+            }
+            .labelStyle(.toolbarButton)
+            .help("Open the daemon log window")
         }
     }
 
-    private func statusRow(title: String, color: Color) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-            Text(title)
-                .font(.caption)
-                .foregroundColor(.secondary)
+    private var findMenu: some View {
+        let hasLeft = overview.controllers.contains { $0.side == "left" }
+        let hasRight = overview.controllers.contains { $0.side == "right" }
+        let finding = daemonBridge.findingLeftJoyCon || daemonBridge.findingRightJoyCon
+        return Menu {
+            Button("Left Joy-Con") { daemonBridge.setFindJoyCon(left: true, right: false) }
+                .disabled(!hasLeft)
+            Button("Right Joy-Con") { daemonBridge.setFindJoyCon(left: false, right: true) }
+                .disabled(!hasRight)
+            Button("Both") { daemonBridge.setFindJoyCon(left: true, right: true) }
+                .disabled(!hasLeft && !hasRight)
+            Divider()
+            Button("Stop") { daemonBridge.setFindJoyCon(left: false, right: false) }
+                .disabled(!finding)
+        } label: {
+            Label("Find Joy-Con", systemImage: finding ? "speaker.wave.3.fill" : "speaker.wave.2")
         }
+        .labelStyle(.toolbarButton)
+        .help("Play a sound on a Joy-Con to locate it")
+    }
+
+    private var mouseAction: some View {
+        let first = overview.controllers.first
+        let gyroAiming = (first?.pointerMethod ?? .optical) == .gyroAiming
+        let gyroEnabled = first?.gyroAimingEnabled ?? false
+        return Button {
+            if gyroAiming {
+                daemonBridge.setGyroAimingEnabled(!gyroEnabled)
+            } else {
+                daemonBridge.toggleMouseMode()
+            }
+        } label: {
+            Label(gyroAiming ? (gyroEnabled ? "Stop Aiming" : "Start Aiming") : "Cycle Mode",
+                  systemImage: gyroAiming ? (gyroEnabled ? "stop.fill" : "scope") : "computermouse.fill")
+        }
+        .labelStyle(.toolbarButton)
+        .help(gyroAiming ? "Start or stop gyro aiming" : "Cycle the mouse speed preset")
     }
 }
 
@@ -179,4 +280,5 @@ struct MainWindow: View {
     MainWindow()
         .environmentObject(DaemonBridge.shared)
         .environmentObject(DaemonBridge.shared.controllerStore)
+        .environmentObject(DaemonBridge.shared.overviewStore)
 }

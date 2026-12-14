@@ -2,6 +2,10 @@
 #include <os/log.h>
 #include <string.h>
 #include <DriverKit/IOBufferMemoryDescriptor.h>
+// IOLib.h also provides mach_absolute_time(), which every input report is
+// stamped with. A zero timestamp makes the HID stack treat each event as older
+// than the last idle deadline, so the controller never counts as user activity
+// and cannot wake a sleeping display.
 #include <DriverKit/IOLib.h>
 #include <DriverKit/IOMemoryDescriptor.h>
 #include <DriverKit/IOMemoryMap.h>
@@ -719,7 +723,7 @@ kern_return_t VirtualJoyConGamepadDevice::dispatchGamepadReport(JoyConReportData
             range.address != 0 && range.length >= sizeof(report)) {
             memcpy((void *)range.address, &report, sizeof(report));
             md->SetLength(sizeof(report));
-            ret = handleReport(0, md, sizeof(report), kIOHIDReportTypeInput, 0);
+            ret = handleReport(mach_absolute_time(), md, sizeof(report), kIOHIDReportTypeInput, 0);
         }
         md->release();
     }
@@ -741,7 +745,7 @@ kern_return_t VirtualJoyConGamepadDevice::dispatchNFCReport(JoyConNFCReportData 
             range.address != 0 && range.length >= sizeof(report)) {
             memcpy((void *)range.address, &report, sizeof(report));
             md->SetLength(sizeof(report));
-            ret = handleReport(0, md, sizeof(report), kIOHIDReportTypeInput, 0);
+            ret = handleReport(mach_absolute_time(), md, sizeof(report), kIOHIDReportTypeInput, 0);
         }
         md->release();
     }
@@ -817,8 +821,11 @@ OSDictionary * VirtualJoyConDualSenseDevice::newDeviceDescription() {
 
 kern_return_t VirtualJoyConDualSenseDevice::setReport(IOMemoryDescriptor * report, IOHIDReportType reportType, IOOptionBits options, uint32_t completionTimeout, OSAction * action) {
     (void)completionTimeout;
-    (void)action;
 
+    // A request that is accepted (kIOReturnSuccess) must be finished with
+    // CompleteReport(). Returning success without it leaves the caller
+    // waiting until the kernel's completion timeout expires, on every
+    // rumble or LED update a game sends.
     if (reportType != kIOHIDReportTypeOutput) {
         return kIOReturnUnsupported;
     }
@@ -840,6 +847,7 @@ kern_return_t VirtualJoyConDualSenseDevice::setReport(IOMemoryDescriptor * repor
     }
 
     if (reportId != kDualSenseOutputReportId) {
+        CompleteReport(action, kIOReturnSuccess, static_cast<uint32_t>(dataLength));
         return kIOReturnSuccess;
     }
 
@@ -850,12 +858,12 @@ kern_return_t VirtualJoyConDualSenseDevice::setReport(IOMemoryDescriptor * repor
     const uint8_t highFrequency = data[effectsOffset + 2];
     const uint8_t lowFrequency  = data[effectsOffset + 3];
     PublishRumbleReport(lowFrequency, highFrequency, false);
+    CompleteReport(action, kIOReturnSuccess, static_cast<uint32_t>(dataLength));
     return kIOReturnSuccess;
 }
 
 kern_return_t VirtualJoyConDualSenseDevice::getReport(IOMemoryDescriptor * report, IOHIDReportType reportType, IOOptionBits options, uint32_t completionTimeout, OSAction * action) {
     (void)completionTimeout;
-    (void)action;
 
     if (reportType != kIOHIDReportTypeFeature) {
         return kIOReturnUnsupported;
@@ -880,7 +888,11 @@ kern_return_t VirtualJoyConDualSenseDevice::getReport(IOMemoryDescriptor * repor
         feature[45] = 0x02;
     }
 
-    return CopyBytesToDescriptor(report, feature, sizeof(feature));
+    kern_return_t ret = CopyBytesToDescriptor(report, feature, sizeof(feature));
+    if (ret == kIOReturnSuccess) {
+        CompleteReport(action, kIOReturnSuccess, static_cast<uint32_t>(sizeof(feature)));
+    }
+    return ret;
 }
 
 kern_return_t VirtualJoyConDualSenseDevice::dispatchDualSenseReport(JoyConReportData reportData) {
@@ -956,7 +968,7 @@ kern_return_t VirtualJoyConDualSenseDevice::dispatchDualSenseReport(JoyConReport
             range.address != 0 && range.length >= sizeof(report)) {
             memcpy((void *)range.address, &report, sizeof(report));
             md->SetLength(sizeof(report));
-            ret = handleReport(0, md, sizeof(report), kIOHIDReportTypeInput, 0);
+            ret = handleReport(mach_absolute_time(), md, sizeof(report), kIOHIDReportTypeInput, 0);
         }
         md->release();
     }
@@ -1054,7 +1066,7 @@ kern_return_t VirtualJoyConMouseDevice::dispatchMouseReport(JoyConMouseReportDat
             range.address != 0 && range.length >= sizeof(report)) {
             memcpy((void *)range.address, &report, sizeof(report));
             md->SetLength(sizeof(report));
-            ret = handleReport(0, md, sizeof(report), kIOHIDReportTypeInput, 0);
+            ret = handleReport(mach_absolute_time(), md, sizeof(report), kIOHIDReportTypeInput, 0);
         }
         md->release();
     }
@@ -1134,7 +1146,7 @@ kern_return_t VirtualJoyConKeyboardDevice::dispatchKeyboardReport(JoyConKeyboard
             range.address != 0 && range.length >= sizeof(report)) {
             memcpy((void *)range.address, &report, sizeof(report));
             md->SetLength(sizeof(report));
-            ret = handleReport(0, md, sizeof(report), kIOHIDReportTypeInput, 0);
+            ret = handleReport(mach_absolute_time(), md, sizeof(report), kIOHIDReportTypeInput, 0);
         }
         md->release();
     }

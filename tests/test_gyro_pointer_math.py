@@ -4,8 +4,9 @@ from pathlib import Path
 
 
 NOMINAL_PACKET_RATE = 200.0 / 3.0
-FRESHNESS_SECONDS = 0.0455
-MAX_PACKET_DT = 0.025
+# Measured cadence is one report per 30 ms per controller; see MouseEmitter.mm.
+FRESHNESS_SECONDS = 0.15
+MAX_PACKET_DT = 0.10
 COUNTS_PER_DEGREE = {"slow": 80.0, "normal": 120.0, "fast": 160.0}
 GESTURE_THRESHOLD = 60.0
 GESTURE_KEY_DWELL_SECONDS = 0.040
@@ -111,13 +112,29 @@ def normalize(vector):
 
 
 def player_space_yaw(gyro_y, gyro_z, gravity):
-    world_yaw = gyro_y * gravity[1] + gyro_z * gravity[2]
+    # `gravity` is the accelerometer direction, which points UP. Rotation about
+    # an up axis is positive turning left, so negate to make right positive.
+    world_yaw = -(gyro_y * gravity[1] + gyro_z * gravity[2])
     relaxed = min(abs(world_yaw) * math.sqrt(2.0), math.hypot(gyro_y, gyro_z))
     return math.copysign(relaxed, world_yaw) if world_yaw else 0.0
 
 
 def canonical_pointer_yaw(yaw, side):
-    return -yaw if side == "right" else yaw
+    # Per-side rates share one frame; Fused averages them as they are. There
+    # is no per-source inversion (see test_right_joycon_frame_needs_no_flip).
+    return yaw
+
+
+def rotate_about_x_half_turn(vector):
+    # The right Joy-Con's IMU relative to the left's: Y and Z swap sign.
+    return (vector[0], -vector[1], -vector[2])
+
+
+def pointer_from_motion(gyro, accel):
+    """Pointer (dx, dy) for one 0.1 s sample of raw gyro (deg/s) and accel (G)."""
+    up = normalize(accel)
+    yaw = player_space_yaw(gyro[1], gyro[2], up)
+    return gyro_pointer_delta(gyro[0], yaw, 0.1, 1.0)
 
 
 def raw_accel_player_space_yaw(gyro_y, gyro_z, accel):
@@ -373,8 +390,9 @@ class GyroPointerMathTests(unittest.TestCase):
     def test_stale_gap_is_dropped_instead_of_accumulated(self):
         clock = GyroPacketClock("right")
         self.assertIsNone(clock.packet(2.000, "right", False, True))
-        self.assertIsNone(clock.packet(2.100, "right", False, True))
-        self.assertAlmostEqual(clock.packet(2.115, "right", False, True), 0.015)
+        # A 200 ms hole is longer than the freshness window, so it is dropped.
+        self.assertIsNone(clock.packet(2.200, "right", False, True))
+        self.assertAlmostEqual(clock.packet(2.230, "right", False, True), 0.030)
 
     def test_speed_presets_change_speed_not_reachability(self):
         for name, scale in COUNTS_PER_DEGREE.items():
@@ -439,7 +457,7 @@ class GyroPointerMathTests(unittest.TestCase):
 
     def test_both_joycons_agree_on_physical_rightward_yaw(self):
         left_yaw = canonical_pointer_yaw(20.0, "left")
-        right_yaw = canonical_pointer_yaw(-20.0, "right")
+        right_yaw = canonical_pointer_yaw(20.0, "right")
         left_dx, _ = gyro_pointer_delta(0.0, left_yaw, 0.1, 1.0)
         right_dx, _ = gyro_pointer_delta(0.0, right_yaw, 0.1, 1.0)
         fused_dx, _ = gyro_pointer_delta(0.0, (left_yaw + right_yaw) * 0.5, 0.1, 1.0)
@@ -449,7 +467,7 @@ class GyroPointerMathTests(unittest.TestCase):
 
     def test_both_joycons_agree_on_physical_leftward_yaw(self):
         left_yaw = canonical_pointer_yaw(-20.0, "left")
-        right_yaw = canonical_pointer_yaw(20.0, "right")
+        right_yaw = canonical_pointer_yaw(-20.0, "right")
         left_dx, _ = gyro_pointer_delta(0.0, left_yaw, 0.1, 1.0)
         right_dx, _ = gyro_pointer_delta(0.0, right_yaw, 0.1, 1.0)
         fused_dx, _ = gyro_pointer_delta(0.0, (left_yaw + right_yaw) * 0.5, 0.1, 1.0)
@@ -458,6 +476,9 @@ class GyroPointerMathTests(unittest.TestCase):
         self.assertLess(fused_dx, 0.0)
 
     def test_player_space_yaw_survives_controller_orientation(self):
+        # A turn to the right is clockwise seen from above: by the right-hand
+        # rule that is a NEGATIVE rate about the up axis, whichever body axis
+        # happens to be pointing up. It must come out as +20 (rightward).
         root_half = math.sqrt(0.5)
         flat = player_space_yaw(0.0, -20.0, (0.0, 0.0, 1.0))
         upright = player_space_yaw(-20.0, 0.0, (0.0, 1.0, 0.0))
@@ -466,15 +487,69 @@ class GyroPointerMathTests(unittest.TestCase):
             -20.0 * root_half,
             (0.0, root_half, root_half),
         )
-        self.assertAlmostEqual(flat, -20.0, places=5)
-        self.assertAlmostEqual(upright, -20.0, places=5)
-        self.assertAlmostEqual(diagonal, -20.0, places=5)
+        self.assertAlmostEqual(flat, 20.0, places=5)
+        self.assertAlmostEqual(upright, 20.0, places=5)
+        self.assertAlmostEqual(diagonal, 20.0, places=5)
+
+    # Physical ground truth, confirmed by hand on 2026-12-14 for Left, Right
+    # and Fused: turning right moves the cursor right, tilting up moves it up.
+    # These pin the whole chain from raw IMU values to pointer motion, so a
+    # sign error can no longer hide behind a per-source "fix".
+
+    def test_physical_right_turn_moves_pointer_right(self):
+        # Joy-Con flat, face up: accelerometer reads +1 G on Z (pointing up).
+        # Clockwise from above is a negative rate about +Z.
+        dx, dy = pointer_from_motion((0.0, 0.0, -20.0), (0.0, 0.0, 1.0))
+        self.assertGreater(dx, 0.0)
+        self.assertAlmostEqual(dy, 0.0)
+
+    def test_physical_left_turn_moves_pointer_left(self):
+        dx, _ = pointer_from_motion((0.0, 0.0, 20.0), (0.0, 0.0, 1.0))
+        self.assertLess(dx, 0.0)
+
+    def test_right_turn_is_right_in_any_grip(self):
+        root_half = math.sqrt(0.5)
+        for up in [(0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (0.0, root_half, root_half)]:
+            gyro = tuple(-20.0 * component for component in up)   # clockwise about up
+            dx, _ = pointer_from_motion(gyro, up)
+            self.assertGreater(dx, 0.0, msg=f"up={up}")
+
+    def test_tilt_up_moves_pointer_up(self):
+        # Positive gyro X is the tilt-up rate (confirmed by hand). Screen Y
+        # grows downward, so up is negative dy, and the virtual stick follows
+        # the physical stick's convention (up is negative).
+        _, dy = pointer_from_motion((20.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        self.assertLess(dy, 0.0)
+        _, stick_y = gyro_right_stick(20.0, 0.0, 0.75, 180.0, 0.12, 1.0)
+        self.assertLess(stick_y, 0.0)
+
+    def test_right_joycon_frame_needs_no_flip(self):
+        # The same physical motion seen in the right Joy-Con's frame (a half
+        # turn about X) gives the same pointer motion, so Left, Right and
+        # Fused all share one code path with no per-side sign.
+        for gyro, accel in [((0.0, 0.0, -20.0), (0.0, 0.0, 1.0)),
+                            ((15.0, -8.0, -12.0), (0.0, 0.6, 0.8)),
+                            ((-10.0, 5.0, 3.0), (0.0, 1.0, 0.0))]:
+            left = pointer_from_motion(gyro, accel)
+            right = pointer_from_motion(rotate_about_x_half_turn(gyro),
+                                        rotate_about_x_half_turn(accel))
+            self.assertAlmostEqual(left[0], right[0], places=9)
+            self.assertAlmostEqual(left[1], right[1], places=9)
+            fused = gyro_pointer_delta(
+                gyro[0],
+                (player_space_yaw(gyro[1], gyro[2], normalize(accel))
+                 + player_space_yaw(*rotate_about_x_half_turn(gyro)[1:],
+                                    normalize(rotate_about_x_half_turn(accel)))) * 0.5,
+                0.1, 1.0)
+            self.assertAlmostEqual(fused[0], left[0], places=9)
 
     def test_retained_gravity_rejects_translational_acceleration(self):
         retained_gravity = (0.0, 0.0, 1.0)
         contaminated_accel = (0.0, 0.5, 1.0)
         self.assertAlmostEqual(player_space_yaw(-20.0, 0.0, retained_gravity), 0.0)
-        self.assertLess(raw_accel_player_space_yaw(-20.0, 0.0, contaminated_accel), -10.0)
+        # Using the raw accelerometer would leak a large false yaw (its sign
+        # does not matter here); the retained estimate must not.
+        self.assertGreater(abs(raw_accel_player_space_yaw(-20.0, 0.0, contaminated_accel)), 10.0)
         updated = update_gravity(retained_gravity, (0.0, 0.0, 0.0), contaminated_accel, 1 / 66.67)
         self.assertEqual(updated, retained_gravity)
 

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstring>
+#include <time.h>
 
 static const uint16_t NINTENDO_MANUFACTURER_ID = 0x0553;
 static NSString *const UUID_INPUT = @"ab7de9be-89fe-49ad-828f-118f09df7fd2";
@@ -48,6 +49,12 @@ static const NSUInteger kJoyConNFCRawTagLength = 540;
 @property (nonatomic, assign) int initStep;
 @property (nonatomic, assign) uint8_t ledMask;
 @property (nonatomic, assign) NSUInteger inputPacketCount;
+// Awake-time seconds (BLEUptimeNow) used by the liveness watchdog.
+@property (nonatomic, assign) CFTimeInterval connectedAtUptime;
+@property (nonatomic, assign) CFTimeInterval lastInputUptime;
+// Bumped for every command put on the wire so a late timeout cannot cancel
+// the command that followed it.
+@property (nonatomic, assign) NSUInteger commandGeneration;
 @property (nonatomic, assign) uint8_t currentCommandID;
 @property (nonatomic, assign) BOOL imuAllZeroLastSeen;
 @property (nonatomic, assign) uint8_t vibrationCounter;
@@ -123,6 +130,28 @@ static uint8_t JoyConMcuCRC8(const uint8_t *bytes, size_t length) {
     return crc;
 }
 
+// Seconds the machine has been awake. Does not advance during system sleep,
+// so a sleep/wake cycle is not mistaken for hours of silence, and it is
+// immune to wall-clock changes (unlike NSDate).
+static CFTimeInterval BLEUptimeNow(void) {
+    return (CFTimeInterval)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e9;
+}
+
+// A streaming Joy-Con sends ~66 packets/s. This much silence on a link that
+// CoreBluetooth still reports as connected means the link is half-open.
+static const CFTimeInterval kInputStallSeconds = 6.0;
+// Connected but never produced a packet (service discovery, subscription or
+// startup silently failed).
+static const CFTimeInterval kStartupStallSeconds = 25.0;
+// CoreBluetooth connection requests never time out on their own.
+static const CFTimeInterval kConnectAttemptTimeoutSeconds = 12.0;
+static const NSUInteger kMaxQueuedCommands = 64;
+
+static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
+    if (failedAttempts <= 0) return 0;
+    return MIN(30.0, 2.0 * pow(2.0, (double)MIN(failedAttempts - 1, (NSInteger)4)));
+}
+
 @implementation BLEManager {
     JoyConDataCallback _dataCallback;
     JoyConStatusCallback _statusCallback;
@@ -131,7 +160,13 @@ static uint8_t JoyConMcuCRC8(const uint8_t *bytes, size_t length) {
     NSMutableDictionary<NSString *, JoyConPeripheralContext *> *_contextsByPeripheralID;
     NSMutableDictionary<NSString *, NSNumber *> *_sideByPeripheralID;
     NSMutableDictionary<NSString *, NSNumber *> *_reconnectAttemptsByPeripheralID;
-    NSMutableDictionary<NSString *, NSDate *> *_lastConnectionAttemptByPeripheralID;
+    NSMutableDictionary<NSString *, NSNumber *> *_lastConnectionAttemptByPeripheralID;  // BLEUptimeNow
+    NSMutableDictionary<NSString *, CBPeripheral *> *_connectingPeripheralsByID;
+    NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *_stallRecoveriesByPeripheralID;
+    NSMutableSet<NSString *> *_selfCancelledPeripheralIDs;
+    NSMutableSet<NSString *> *_reconnectSuppressedPeripheralIDs;
+    NSTimer *_watchdogTimer;
+    BOOL _autoReconnectEnabled;
     NSMutableDictionary<NSString *, CBPeripheral *> *_pendingPeripheralsByID;
     NSMutableDictionary<NSString *, NSString *> *_pendingNamesByID;
     NSMutableDictionary<NSString *, NSNumber *> *_pendingRSSIByID;
@@ -154,6 +189,11 @@ static uint8_t JoyConMcuCRC8(const uint8_t *bytes, size_t length) {
         _sideByPeripheralID = [NSMutableDictionary dictionary];
         _reconnectAttemptsByPeripheralID = [NSMutableDictionary dictionary];
         _lastConnectionAttemptByPeripheralID = [NSMutableDictionary dictionary];
+        _connectingPeripheralsByID = [NSMutableDictionary dictionary];
+        _stallRecoveriesByPeripheralID = [NSMutableDictionary dictionary];
+        _selfCancelledPeripheralIDs = [NSMutableSet set];
+        _reconnectSuppressedPeripheralIDs = [NSMutableSet set];
+        _autoReconnectEnabled = YES;
         _pendingPeripheralsByID = [NSMutableDictionary dictionary];
         _pendingNamesByID = [NSMutableDictionary dictionary];
         _pendingRSSIByID = [NSMutableDictionary dictionary];
@@ -161,8 +201,193 @@ static uint8_t JoyConMcuCRC8(const uint8_t *bytes, size_t length) {
         _connectingPeripheralIDs = [NSMutableSet set];
         _pendingInitializationPeripheralIDs = [NSMutableArray array];
         self.centralManager = [[CBCentralManager alloc] initWithDelegate:self queue:nil];
+
+        __weak BLEManager *weakSelf = self;
+        _watchdogTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                         repeats:YES
+                                                           block:^(NSTimer * _Nonnull timer) {
+            [weakSelf watchdogTick];
+        }];
+        _watchdogTimer.tolerance = 0.2;
     }
     return self;
+}
+
+#pragma mark - Liveness watchdog and recovery
+
+- (void)setAutoReconnectEnabled:(BOOL)enabled {
+    _autoReconnectEnabled = enabled;
+    if (enabled) {
+        [_reconnectSuppressedPeripheralIDs removeAllObjects];
+        if (!_isShuttingDown && ![self hasBothSides]) {
+            [self startScanning];
+        }
+    }
+    [self emitTelemetry:"reconnect.policy"
+                 detail:enabled ? @"autoReconnect=true" : @"autoReconnect=false"
+                   side:JoyConSide::Left
+                   name:nil];
+}
+
+// Runs once a second on the main run loop. Everything in here is a recovery
+// path for a state CoreBluetooth will otherwise sit in forever.
+- (void)watchdogTick {
+    if (_isShuttingDown || self.centralManager.state != CBManagerStatePoweredOn) {
+        return;
+    }
+    const CFTimeInterval now = BLEUptimeNow();
+
+    for (NSString *peripheralID in _contextsByPeripheralID.allKeys) {
+        JoyConPeripheralContext *context = _contextsByPeripheralID[peripheralID];
+        if (!context) continue;
+        if (context.inputPacketCount > 0) {
+            const CFTimeInterval silence = now - context.lastInputUptime;
+            if (silence > kInputStallSeconds) {
+                [self recoverStalledContext:context
+                                     reason:[NSString stringWithFormat:@"no input for %.1fs", silence]];
+            }
+        } else if (now - context.connectedAtUptime > kStartupStallSeconds) {
+            [self recoverStalledContext:context reason:@"connected but never started streaming"];
+        }
+    }
+
+    for (NSString *peripheralID in _connectingPeripheralIDs.allObjects) {
+        NSNumber *startedAt = _lastConnectionAttemptByPeripheralID[peripheralID];
+        if (startedAt && now - startedAt.doubleValue <= kConnectAttemptTimeoutSeconds) {
+            continue;
+        }
+        CBPeripheral *peripheral = _connectingPeripheralsByID[peripheralID];
+        NSNumber *sideValue = _sideByPeripheralID[peripheralID];
+        JoyConSide side = sideValue ? (JoyConSide)sideValue.integerValue : JoyConSide::Left;
+        [self emitTelemetry:"connect.timeout"
+                     detail:[NSString stringWithFormat:@"no connection after %.0fs", kConnectAttemptTimeoutSeconds]
+                       side:side
+                       name:peripheral.name];
+        [self emitStatus:"connectFailed" message:"Connection attempt timed out" side:side name:peripheral.name];
+        [_connectingPeripheralIDs removeObject:peripheralID];
+        [_connectingPeripheralsByID removeObjectForKey:peripheralID];
+        if (peripheral) {
+            [_selfCancelledPeripheralIDs addObject:peripheralID];
+            [self.centralManager cancelPeripheralConnection:peripheral];
+        }
+        [self connectNextPendingPeripheralIfPossible];
+        [self startScanning];
+    }
+}
+
+- (void)recoverStalledContext:(JoyConPeripheralContext *)context reason:(NSString *)reason {
+    NSString *peripheralID = [self keyForContext:context];
+    const CFTimeInterval now = BLEUptimeNow();
+
+    // If a device really does go quiet in normal operation, bouncing the link
+    // every few seconds would be worse than the stall. After three recoveries
+    // in ten minutes, leave that device alone for ten minutes.
+    NSMutableArray<NSNumber *> *history = _stallRecoveriesByPeripheralID[peripheralID];
+    if (!history) {
+        history = [NSMutableArray array];
+        _stallRecoveriesByPeripheralID[peripheralID] = history;
+    }
+    while (history.count > 0 && now - history.firstObject.doubleValue > 600.0) {
+        [history removeObjectAtIndex:0];
+    }
+    if (history.count >= 3) {
+        return;
+    }
+    [history addObject:@(now)];
+
+    std::cout << "[BLE] Watchdog: " << [[self labelForSide:context.side] UTF8String]
+              << " Joy-Con " << [reason UTF8String] << "; reconnecting" << std::endl;
+    [self emitTelemetry:"watchdog.stall" detail:reason forContext:context];
+
+    // Stop this context from being re-detected on the next tick.
+    context.lastInputUptime = now;
+    context.connectedAtUptime = now;
+
+    [_selfCancelledPeripheralIDs addObject:peripheralID];
+    if (context.peripheral) {
+        [self.centralManager cancelPeripheralConnection:context.peripheral];
+    }
+
+    // didDisconnectPeripheral normally finishes the job. If CoreBluetooth has
+    // lost track of the peripheral it never arrives, so finish it ourselves.
+    __weak BLEManager *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        BLEManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf->_contextsByPeripheralID[peripheralID] == context) {
+            [strongSelf teardownPeripheralID:peripheralID reason:@"watchdog forced teardown"];
+            [strongSelf connectNextPendingPeripheralIfPossible];
+            [strongSelf startScanning];
+        }
+    });
+}
+
+// Single exit path for a connection: called for a real disconnect, a watchdog
+// recovery, and a Bluetooth reset. Safe to call for an unknown peripheral.
+- (void)teardownPeripheralID:(NSString *)peripheralID reason:(NSString *)reason {
+    JoyConPeripheralContext *context = _contextsByPeripheralID[peripheralID];
+    const BOOL selfInitiated = [_selfCancelledPeripheralIDs containsObject:peripheralID];
+    [_selfCancelledPeripheralIDs removeObject:peripheralID];
+
+    if (context) {
+        std::cout << "[BLE] Disconnected " << [[self labelForSide:context.side] UTF8String] << " Joy-Con" << std::endl;
+        [self emitTelemetry:"connect.disconnected" detail:reason ?: @"Disconnected" forContext:context];
+        [self emitStatus:"disconnected"
+                 message:reason ? [reason UTF8String] : "Disconnected"
+              forContext:context];
+        [context.responseTimer invalidate];
+        context.responseTimer = nil;
+        [context.nfcPollTimer invalidate];
+        context.nfcPollTimer = nil;
+        context.nfcScanning = NO;
+        context.commandInFlight = NO;
+        context.waitingForResponse = NO;
+        [context.commandQueue removeAllObjects];
+        [context.commandLabels removeAllObjects];
+        [context.commandWaitsForProtocolResponse removeAllObjects];
+        context.peripheral.delegate = nil;
+
+        // With auto-reconnect off, a controller that drops stays dropped
+        // until the user asks for a scan. Our own recoveries always reconnect.
+        if (!_autoReconnectEnabled && !selfInitiated) {
+            [_reconnectSuppressedPeripheralIDs addObject:peripheralID];
+        }
+    } else {
+        std::cout << "[BLE] Disconnected Joy-Con" << std::endl;
+    }
+
+    [_contextsByPeripheralID removeObjectForKey:peripheralID];
+    [_connectingPeripheralIDs removeObject:peripheralID];
+    [_connectingPeripheralsByID removeObjectForKey:peripheralID];
+    [_pendingInitializationPeripheralIDs removeObject:peripheralID];
+    if ([_startupOwnerPeripheralID isEqualToString:peripheralID]) {
+        _startupOwnerPeripheralID = nil;
+        [self startNextQueuedInitializationIfPossible];
+    }
+}
+
+// Bluetooth was switched off, reset, or lost authorisation. CoreBluetooth
+// invalidates every CBPeripheral without calling didDisconnectPeripheral, so
+// everything keyed by peripheral has to go or those devices are ignored
+// forever once the radio returns.
+- (void)purgeAllConnectionsWithReason:(NSString *)reason {
+    for (NSString *peripheralID in _contextsByPeripheralID.allKeys) {
+        [_selfCancelledPeripheralIDs addObject:peripheralID];
+        [self teardownPeripheralID:peripheralID reason:reason];
+    }
+    [_selfCancelledPeripheralIDs removeAllObjects];
+    [_connectingPeripheralIDs removeAllObjects];
+    [_connectingPeripheralsByID removeAllObjects];
+    [_pendingPeripheralsByID removeAllObjects];
+    [_pendingNamesByID removeAllObjects];
+    [_pendingRSSIByID removeAllObjects];
+    [_pendingSideWasInferredByID removeAllObjects];
+    [_pendingInitializationPeripheralIDs removeAllObjects];
+    [_reconnectAttemptsByPeripheralID removeAllObjects];
+    [_lastConnectionAttemptByPeripheralID removeAllObjects];
+    [_stallRecoveriesByPeripheralID removeAllObjects];
+    [self.discoveredPeripherals removeAllObjects];
+    _startupOwnerPeripheralID = nil;
 }
 
 - (void)setDataCallback:(JoyConDataCallback)callback {
@@ -430,9 +655,10 @@ static uint8_t JoyConMcuCRC8(const uint8_t *bytes, size_t length) {
     NSNumber *attemptValue = _reconnectAttemptsByPeripheralID[peripheralID] ?: @0;
 
     _sideByPeripheralID[peripheralID] = @((NSInteger)side);
-    _lastConnectionAttemptByPeripheralID[peripheralID] = [NSDate date];
+    _lastConnectionAttemptByPeripheralID[peripheralID] = @(BLEUptimeNow());
     _reconnectAttemptsByPeripheralID[peripheralID] = @(attemptValue.integerValue + 1);
     [_connectingPeripheralIDs addObject:peripheralID];
+    _connectingPeripheralsByID[peripheralID] = peripheral;
 
     std::cout << "[BLE] Connecting to " << [[self labelForSide:side] UTF8String]
               << " Joy-Con: " << [deviceName UTF8String]
@@ -655,6 +881,14 @@ waitsForProtocolResponse:(BOOL)waitsForProtocolResponse
     if (!commandData || !context) {
         return;
     }
+    if (context.commandQueue.count >= kMaxQueuedCommands) {
+        // The link is not draining. Queueing more only delays recovery.
+        [self emitTelemetry:"command.dropped"
+                     detail:[NSString stringWithFormat:@"label=%@ queueDepth=%lu",
+                             label ?: @"command", (unsigned long)context.commandQueue.count]
+                 forContext:context];
+        return;
+    }
     [context.commandQueue addObject:commandData];
     [context.commandLabels addObject:label ?: @"command"];
     [context.commandWaitsForProtocolResponse addObject:@(waitsForProtocolResponse)];
@@ -701,6 +935,7 @@ waitsForProtocolResponse:(BOOL)waitsForProtocolResponse
     }
 
     const uint8_t *bytes = (const uint8_t *)commandData.bytes;
+    context.commandGeneration += 1;
     context.commandInFlight = YES;
     context.waitingForResponse = waitsForProtocolResponse;
     context.currentCommandWaitsForProtocolResponse = waitsForProtocolResponse;
@@ -742,17 +977,20 @@ waitsForProtocolResponse:(BOOL)waitsForProtocolResponse
         });
         return;
     }
-    if (waitsForProtocolResponse) {
-        [self scheduleCommandTimeoutForContext:context label:label];
-    }
+    // Every command that is waiting on something (a protocol response or
+    // just the GATT write acknowledgement) gets a timeout. A lost ack used to
+    // leave commandInFlight set forever, which froze this controller's queue
+    // and, during startup, blocked the other Joy-Con from initialising.
+    [self scheduleCommandTimeoutForContext:context label:label];
 }
 
 - (void)scheduleCommandTimeoutForContext:(JoyConPeripheralContext *)context label:(NSString *)label {
     [context.responseTimer invalidate];
+    const NSUInteger generation = context.commandGeneration;
     context.responseTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
                                                             repeats:NO
                                                               block:^(NSTimer * _Nonnull timer) {
-        if (!context.waitingForResponse) {
+        if (!context.commandInFlight || context.commandGeneration != generation) {
             return;
         }
         std::cout << "[BLE] Warning: No response for "
@@ -1831,6 +2069,12 @@ waitsForProtocolResponse:NO
         case CBManagerStatePoweredOff:
             std::cout << "[BLE] Bluetooth powered off" << std::endl;
             [self emitTelemetry:"central.poweredOff" detail:@"Bluetooth is off" side:JoyConSide::Left name:nil];
+            [self purgeAllConnectionsWithReason:@"Bluetooth turned off"];
+            break;
+        case CBManagerStateResetting:
+            std::cout << "[BLE] Bluetooth resetting" << std::endl;
+            [self emitTelemetry:"central.resetting" detail:@"Bluetooth stack restarting" side:JoyConSide::Left name:nil];
+            [self purgeAllConnectionsWithReason:@"Bluetooth reset"];
             break;
         case CBManagerStateUnsupported:
             std::cout << "[BLE] Bluetooth not supported" << std::endl;
@@ -1839,6 +2083,7 @@ waitsForProtocolResponse:NO
         case CBManagerStateUnauthorized:
             std::cout << "[BLE] Bluetooth unauthorized" << std::endl;
             [self emitTelemetry:"central.unauthorized" detail:@"Bluetooth permission denied" side:JoyConSide::Left name:nil];
+            [self purgeAllConnectionsWithReason:@"Bluetooth permission denied"];
             break;
         default:
             std::cout << "[BLE] Bluetooth state: " << (int)central.state << std::endl;
@@ -1865,6 +2110,10 @@ waitsForProtocolResponse:NO
         return;
     }
 
+    if ([_reconnectSuppressedPeripheralIDs containsObject:peripheralID]) {
+        return;
+    }
+
     if ([self activeOrPendingConnectionCount] >= 2) {
         return;
     }
@@ -1872,7 +2121,21 @@ waitsForProtocolResponse:NO
     NSString *deviceName = peripheral.name ?: advertisementData[CBAdvertisementDataLocalNameKey] ?: @"Unknown";
     NSNumber *explicitSide = [self explicitSideForPeripheralName:deviceName];
     BOOL sideWasInferred = (explicitSide == nil);
-    JoyConSide side = explicitSide ? (JoyConSide)explicitSide.integerValue : [self missingOrDefaultSide];
+    JoyConSide side;
+    if (explicitSide) {
+        side = (JoyConSide)explicitSide.integerValue;
+    } else {
+        // A controller we have already seen keeps the side it had. Inferring
+        // from arrival order again would swap left and right whenever both
+        // drop and come back in the other order.
+        NSNumber *rememberedSide = _sideByPeripheralID[peripheralID];
+        JoyConSide remembered = rememberedSide ? (JoyConSide)rememberedSide.integerValue : JoyConSide::Left;
+        if (rememberedSide && ![self hasContextForSide:remembered] && ![self hasPendingConnectionForSide:remembered]) {
+            side = remembered;
+        } else {
+            side = [self missingOrDefaultSide];
+        }
+    }
     NSData *manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey];
     NSString *manufacturerHex = [self hexStringForData:manufacturerData maxBytes:32];
 
@@ -1896,17 +2159,15 @@ waitsForProtocolResponse:NO
         return;
     }
 
-    NSDate *lastAttempt = _lastConnectionAttemptByPeripheralID[peripheralID];
+    // Short exponential backoff between attempts on the same device
+    // (2s, 4s, 8s, 16s, then 30s). This was a flat three minutes, so one
+    // failed attempt left a controller unusable for that long.
+    NSNumber *lastAttempt = _lastConnectionAttemptByPeripheralID[peripheralID];
     NSNumber *attemptValue = _reconnectAttemptsByPeripheralID[peripheralID] ?: @0;
     if (lastAttempt && attemptValue.integerValue > 0) {
-        NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:lastAttempt];
-        if (elapsed < 180.0) {
-            std::cout << "[BLE] Cooldown active for " << [deviceName UTF8String]
-                      << ". Waiting " << (int)(180.0 - elapsed) << " more seconds" << std::endl;
-            [self emitTelemetry:"scan.cooldown"
-                         detail:[NSString stringWithFormat:@"remainingSeconds=%.0f", 180.0 - elapsed]
-                           side:side
-                           name:deviceName];
+        const CFTimeInterval elapsed = BLEUptimeNow() - lastAttempt.doubleValue;
+        const CFTimeInterval backoff = BLEReconnectBackoffSeconds(attemptValue.integerValue);
+        if (elapsed < backoff) {
             return;
         }
     }
@@ -1948,9 +2209,15 @@ waitsForProtocolResponse:NO
     context.side = side;
     context.sideWasInferred = ([self explicitSideForPeripheralName:peripheral.name] == nil);
     context.ledMask = side == JoyConSide::Left ? 0x01 : 0x02;
+    context.connectedAtUptime = BLEUptimeNow();
+    context.lastInputUptime = context.connectedAtUptime;
     _contextsByPeripheralID[peripheralID] = context;
     [_connectingPeripheralIDs removeObject:peripheralID];
+    [_connectingPeripheralsByID removeObjectForKey:peripheralID];
     _reconnectAttemptsByPeripheralID[peripheralID] = @0;
+    // A fresh connection starts with a clean slate: any "we cancelled this"
+    // marker belongs to the attempt that just ended.
+    [_selfCancelledPeripheralIDs removeObject:peripheralID];
 
     std::cout << "[BLE] Connected " << [[self labelForSide:side] UTF8String] << " Joy-Con. Discovering services..." << std::endl;
     [self emitTelemetry:"connect.connected" detail:@"CoreBluetooth didConnectPeripheral" forContext:context];
@@ -1970,6 +2237,7 @@ didFailToConnectPeripheral:(CBPeripheral *)peripheral
                  error:(NSError *)error {
     NSString *peripheralID = [self keyForPeripheral:peripheral];
     [_connectingPeripheralIDs removeObject:peripheralID];
+    [_connectingPeripheralsByID removeObjectForKey:peripheralID];
     std::cout << "[BLE] Failed to connect: " << [[error localizedDescription] UTF8String] << std::endl;
     NSNumber *sideValue = _sideByPeripheralID[peripheralID];
     JoyConSide side = sideValue ? (JoyConSide)sideValue.integerValue : JoyConSide::Left;
@@ -1982,11 +2250,9 @@ didFailToConnectPeripheral:(CBPeripheral *)peripheral
                 side:side
                 name:peripheral.name];
 
-    NSNumber *attemptValue = _reconnectAttemptsByPeripheralID[peripheralID] ?: @1;
-    NSTimeInterval backoff = pow(2, MIN((int)attemptValue.integerValue, 5)) * 30.0;
-    std::cout << "[BLE] Will retry scan in " << (int)backoff << " seconds" << std::endl;
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(backoff * NSEC_PER_SEC)),
+    // Keep scanning. The per-device backoff in didDiscoverPeripheral paces
+    // the retries; this used to wait between one and sixteen minutes.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         [self connectNextPendingPeripheralIfPossible];
         [self startScanning];
@@ -1997,27 +2263,7 @@ didFailToConnectPeripheral:(CBPeripheral *)peripheral
 didDisconnectPeripheral:(CBPeripheral *)peripheral
                  error:(NSError *)error {
     NSString *peripheralID = [self keyForPeripheral:peripheral];
-    JoyConPeripheralContext *context = _contextsByPeripheralID[peripheralID];
-    if (context) {
-        std::cout << "[BLE] Disconnected " << [[self labelForSide:context.side] UTF8String] << " Joy-Con" << std::endl;
-        [self emitTelemetry:"connect.disconnected"
-                     detail:error.localizedDescription ?: @"Disconnected"
-                 forContext:context];
-        [self emitStatus:"disconnected"
-                 message:error.localizedDescription ? [error.localizedDescription UTF8String] : "Disconnected"
-              forContext:context];
-        [context.responseTimer invalidate];
-    } else {
-        std::cout << "[BLE] Disconnected Joy-Con" << std::endl;
-    }
-
-    [_contextsByPeripheralID removeObjectForKey:peripheralID];
-    [_connectingPeripheralIDs removeObject:peripheralID];
-    [_pendingInitializationPeripheralIDs removeObject:peripheralID];
-    if ([_startupOwnerPeripheralID isEqualToString:peripheralID]) {
-        _startupOwnerPeripheralID = nil;
-        [self startNextQueuedInitializationIfPossible];
-    }
+    [self teardownPeripheralID:peripheralID reason:error.localizedDescription ?: @"Disconnected"];
 
     if (!_isShuttingDown) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
@@ -2160,6 +2406,10 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
     if (!context) {
         return;
     }
+
+    // Any notification proves the link is alive, including NFC frames and
+    // command responses that never reach the input callback.
+    context.lastInputUptime = BLEUptimeNow();
 
     NSData *data = characteristic.value;
     if ([characteristic isEqual:context.responseCharacteristic]) {

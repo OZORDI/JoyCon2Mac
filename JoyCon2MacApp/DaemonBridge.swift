@@ -25,6 +25,10 @@ struct ControllerState: Identifiable {
     var leftStickY: Int16
     var rightStickX: Int16
     var rightStickY: Int16
+    /// Right stick as sent to the virtual gamepad (physical + gyro). Nil when
+    /// the daemon is not posting gamepad reports.
+    var outputRightStickX: Int16? = nil
+    var outputRightStickY: Int16? = nil
     var gyroX: Double
     var gyroY: Double
     var gyroZ: Double
@@ -61,7 +65,73 @@ struct ControllerState: Identifiable {
 /// stick or IMU sample does not invalidate every view that observes daemon
 /// lifecycle, settings, or NFC state.
 final class ControllerStore: ObservableObject {
+    @Published fileprivate(set) var controllers: [ControllerState] = [] {
+        didSet { revision &+= 1 }
+    }
+
+    /// Changes on every publish. Live panes key a `Memo` on this while they
+    /// are visible, and on a constant while hidden, so a hidden pane costs one
+    /// cheap `body` call per sample instead of a full redraw.
+    private(set) var revision: UInt64 = 0
+}
+
+/// The same controllers at a rate suited to panes that are mostly settings
+/// and status (Controllers, Mouse). It publishes immediately when anything a
+/// person acts on changes (connection, status, a mode or binding), and
+/// otherwise twice a second for the slow-moving numbers (battery, packets).
+///
+/// Those panes used to observe `ControllerStore` directly and were rebuilt
+/// 30 times a second for a packet counter, which kept the main thread busy
+/// enough to make switching panes feel sluggish.
+final class ControllerOverviewStore: ObservableObject {
     @Published fileprivate(set) var controllers: [ControllerState] = []
+
+    private var lastSignature = 0
+    private var lastPublishUptime: TimeInterval = 0
+    private let refreshInterval: TimeInterval = 0.5
+
+    fileprivate func offer(_ latest: [ControllerState]) {
+        let signature = Self.signature(of: latest)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard signature != lastSignature || now - lastPublishUptime >= refreshInterval else {
+            return
+        }
+        lastSignature = signature
+        lastPublishUptime = now
+        controllers = latest
+    }
+
+    /// Everything that should show up without waiting for the next refresh.
+    private static func signature(of controllers: [ControllerState]) -> Int {
+        var hasher = Hasher()
+        for c in controllers {
+            hasher.combine(c.id)
+            hasher.combine(c.side)
+            hasher.combine(c.name)
+            hasher.combine(c.macAddress)
+            hasher.combine(c.isConnected)
+            hasher.combine(c.status)
+            hasher.combine(c.mouseMode.rawValue)
+            hasher.combine(c.mouseSource.rawValue)
+            hasher.combine(c.mouseActiveSide)
+            hasher.combine(c.mouseDistance == 0)
+            hasher.combine(c.pointerMethod.rawValue)
+            hasher.combine(c.gyroMouseSource.rawValue)
+            hasher.combine(c.gyroOutputMode.rawValue)
+            hasher.combine(c.gyroStickFullRate)
+            hasher.combine(c.gyroStickMinimumOutput)
+            hasher.combine(c.gyroStickResponseCurve)
+            hasher.combine(c.gyroAimingEnabled)
+            hasher.combine(c.gyroOutputActive)
+            hasher.combine(c.gyroCalibrating)
+            hasher.combine(c.gyroActiveSource)
+            hasher.combine(c.gyroActivationMode.rawValue)
+            hasher.combine(c.gyroActivationSlot1.rawValue)
+            hasher.combine(c.gyroActivationSlot2.rawValue)
+            hasher.combine(c.gyroActivationSlot3.rawValue)
+        }
+        return hasher.finalize()
+    }
 }
 
 enum MouseMode: Int {
@@ -436,10 +506,12 @@ class DaemonBridge: ObservableObject {
     static let shared = DaemonBridge()
 
     let controllerStore = ControllerStore()
+    let overviewStore = ControllerOverviewStore()
     var controllers: [ControllerState] {
         get { controllerStore.controllers }
         set {
             controllerStore.controllers = newValue
+            overviewStore.offer(newValue)
             let count = newValue.lazy.filter(\.isConnected).count
             if connectedControllerCount != count {
                 connectedControllerCount = count
@@ -455,6 +527,9 @@ class DaemonBridge: ObservableObject {
     @Published var driverInstallStatus: String = ""
     @Published var findingLeftJoyCon = false
     @Published var findingRightJoyCon = false
+    /// Owned here rather than by NFCView so the toolbar's Scan control and
+    /// the pane agree, and so it survives the pane being hidden.
+    @Published private(set) var isScanningNFC = false
 
     // Background queue that owns stream parsing and throttling.
     // Nothing on this queue touches @Published state directly.
@@ -558,6 +633,11 @@ class DaemonBridge: ObservableObject {
 
         shouldRestartAfterTermination = false
         daemonProcess = nil
+        // Same ordering rule as handleDaemonTerminated(): drop the observer
+        // before the application it watches. A start request can land in the
+        // gap between the helper dying and that handler running.
+        daemonTerminationObservation?.invalidate()
+        daemonTerminationObservation = nil
         daemonApplication = nil
         outputPipe = nil
         controllers.removeAll()
@@ -592,7 +672,7 @@ class DaemonBridge: ObservableObject {
         }
 
         process.executableURL = daemonPath
-        var processArguments = ["--json"]
+        var processArguments = ["--json", "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
         if UserDefaults.standard.bool(forKey: "sdlOnlyMode") {
             processArguments.append("--sdl-only")
         }
@@ -643,6 +723,7 @@ class DaemonBridge: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.sendStoredRailBindings()
                 self?.sendStoredMouseSettings()
+                self?.sendStoredControllerSettings()
             }
         } catch {
             TelemetryStore.shared.append("Failed to start daemon: \(error)")
@@ -714,7 +795,10 @@ class DaemonBridge: ObservableObject {
             var arguments = [
                 "--json",
                 "--json-file", streamPath.path,
-                "--control-file", controlPath.path
+                "--control-file", controlPath.path,
+                // The daemon exits when this pid does, so it can't outlive
+                // the app after a quit, crash or force-quit.
+                "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)
             ]
             if inputTraceEnabled {
                 arguments.append("--debug-input")
@@ -725,6 +809,7 @@ class DaemonBridge: ObservableObject {
             configuration.arguments = arguments
 
             isDaemonRunning = true
+            startSupervisingDaemon()
 
             NSWorkspace.shared.openApplication(at: helperApp, configuration: configuration) { [weak self] app, error in
                 DispatchQueue.main.async {
@@ -768,6 +853,9 @@ class DaemonBridge: ObservableObject {
 
     func stopDaemon() {
         isDaemonRunning = false
+        isScanningNFC = false
+        stopSupervisingDaemon()
+        ControllerNotifier.shared.reset()
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         daemonTerminationObservation?.invalidate()
         daemonTerminationObservation = nil
@@ -800,6 +888,24 @@ class DaemonBridge: ObservableObject {
                     process.interrupt()
                 }
             }
+        }
+    }
+
+    /// Stops the daemon and waits briefly for it to exit, for use while the
+    /// app is quitting: stopDaemon()'s SIGKILL fallback is scheduled on the
+    /// main queue, which never runs again once the app terminates. Without
+    /// this the daemon outlived the app and kept the Joy-Cons connected.
+    func stopDaemonBeforeExit(timeout: TimeInterval = 1.5) {
+        let pid = daemonApplication?.processIdentifier
+            ?? (daemonProcess?.isRunning == true ? daemonProcess?.processIdentifier : nil)
+        stopDaemon()
+        guard let pid, pid > 0 else { return }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Darwin.kill(pid, 0) == 0 && Date() < deadline {
+            usleep(20_000)
+        }
+        if Darwin.kill(pid, 0) == 0 {
+            Darwin.kill(pid, SIGKILL)
         }
     }
 
@@ -925,6 +1031,7 @@ class DaemonBridge: ObservableObject {
     }
 
     private func parseDaemonLineOnIngestQueue(_ line: String) {
+        noteDaemonLineReceived()
         guard line.hasPrefix("{"), let data = line.data(using: .utf8) else {
             TelemetryStore.shared.append(line)
             return
@@ -954,7 +1061,10 @@ class DaemonBridge: ObservableObject {
         case "daemon":
             let status = stringValue(object["status"], default: "unknown")
             let detail = stringValue(object["detail"], default: "")
-            TelemetryStore.shared.append("[daemon] \(status)\(detail.isEmpty ? "" : " - \(detail)")")
+            // Heartbeats exist for the liveness check above; they are only
+            // worth reading when debugging.
+            TelemetryStore.shared.append("[daemon] \(status)\(detail.isEmpty ? "" : " - \(detail)")",
+                                         level: status == "heartbeat" ? .debug : LogLevel.forDaemonStatus(status))
             DispatchQueue.main.async { [weak self] in
                 if status == "started" { self?.isDaemonRunning = true }
                 else if status == "exiting" { self?.isDaemonRunning = false }
@@ -963,6 +1073,7 @@ class DaemonBridge: ObservableObject {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                         self?.sendStoredRailBindings()
                         self?.sendStoredMouseSettings()
+                        self?.sendStoredControllerSettings()
                     }
                 }
             }
@@ -971,9 +1082,13 @@ class DaemonBridge: ObservableObject {
             let phase = stringValue(object["phase"], default: "unknown")
             let detail = stringValue(object["detail"], default: "")
             let name = stringValue(object["name"], default: "")
-            TelemetryStore.shared.append("[\(side)] \(phase)\(name.isEmpty ? "" : " \(name)")\(detail.isEmpty ? "" : " - \(detail)")")
+            TelemetryStore.shared.append("[\(side)] \(phase)\(name.isEmpty ? "" : " \(name)")\(detail.isEmpty ? "" : " - \(detail)")",
+                                         level: LogLevel.forTelemetryPhase(phase))
         case "controller":
             let snapshot = buildControllerStatus(from: object)
+            ControllerNotifier.shared.controllerStatusChanged(side: snapshot.side,
+                                                              name: snapshot.name,
+                                                              status: snapshot.status)
             pendingStatusSnapshots[snapshot.side] = snapshot
             scheduleMainApplyLocked()
         case "state":
@@ -1105,6 +1220,8 @@ class DaemonBridge: ObservableObject {
             leftStickY: int16Value(object["leftStickY"]),
             rightStickX: int16Value(object["rightStickX"]),
             rightStickY: int16Value(object["rightStickY"]),
+            outputRightStickX: object["outputRightStickX"].map { int16Value($0) },
+            outputRightStickY: object["outputRightStickY"].map { int16Value($0) },
             gyroX: doubleValue(object["gyroX"]),
             gyroY: doubleValue(object["gyroY"]),
             gyroZ: doubleValue(object["gyroZ"]),
@@ -1437,6 +1554,7 @@ class DaemonBridge: ObservableObject {
         sendControlCommand(["cmd": "setPointerMethod", "value": method.rawValue])
         sendControlCommand(["cmd": "setGyroAimingEnabled", "value": shouldEnableGyro ? 1 : 0])
         UserDefaults.standard.set(method.rawValue, forKey: "mouse.pointerMethod")
+        UserDefaults.standard.set(shouldEnableGyro, forKey: "mouse.gyroAimingEnabled")
         pendingPointerMethod = method
         pendingPointerMethodDeadline = Date().addingTimeInterval(pendingEchoWindow)
         pendingGyroAimingEnabled = shouldEnableGyro
@@ -1487,7 +1605,13 @@ class DaemonBridge: ObservableObject {
 
     func setGyroStickSettings(fullRate: Double,
                               minimumOutput: Double,
-                              responseCurve: Double) {
+                              responseCurve: Double,
+                              style: Int,
+                              fullTilt: Double) {
+        let appliedStyle = style == 1 ? 1 : 0
+        let appliedFullTilt = min(max(fullTilt, 5), 60)
+        UserDefaults.standard.set(appliedStyle, forKey: "mouse.gyroStickStyle")
+        UserDefaults.standard.set(appliedFullTilt, forKey: "mouse.gyroStickFullTilt")
         let appliedFullRate = min(max(fullRate, 30), 720)
         let appliedMinimumOutput = min(max(minimumOutput, 0), 0.5)
         let appliedResponseCurve = min(max(responseCurve, 0.25), 4)
@@ -1498,7 +1622,9 @@ class DaemonBridge: ObservableObject {
             "cmd": "setGyroStickSettings",
             "fullRate": appliedFullRate,
             "minimumOutput": appliedMinimumOutput,
-            "responseCurve": appliedResponseCurve
+            "responseCurve": appliedResponseCurve,
+            "style": appliedStyle,
+            "fullTilt": appliedFullTilt
         ])
         if !controllers.isEmpty {
             var updated = controllers
@@ -1513,6 +1639,9 @@ class DaemonBridge: ObservableObject {
 
     func setGyroAimingEnabled(_ enabled: Bool) {
         sendControlCommand(["cmd": "setGyroAimingEnabled", "value": enabled ? 1 : 0])
+        // Remembered so a daemon restart (including the automatic one after a
+        // crash or hang) puts aiming back the way the user left it.
+        UserDefaults.standard.set(enabled, forKey: "mouse.gyroAimingEnabled")
         pendingGyroAimingEnabled = enabled
         pendingGyroAimingEnabledDeadline = Date().addingTimeInterval(pendingEchoWindow)
         if !controllers.isEmpty {
@@ -1572,6 +1701,128 @@ class DaemonBridge: ObservableObject {
         sendControlCommand(["cmd": "setRailBindings", "bindings": bindings])
     }
 
+    // MARK: - Controller settings (Settings pane)
+
+    /// `deadzone` is a fraction of stick travel; `sensitivity` multiplies the
+    /// daemon's built-in stick gain (1.0 = default).
+    func setStickSettings(deadzone: Double, sensitivity: Double) {
+        sendControlCommand(["cmd": "setStickSettings", "deadzone": deadzone, "sensitivity": sensitivity])
+    }
+
+    /// Makes the daemon forget and re-measure both stick centres.
+    func calibrateSticks() {
+        TelemetryStore.shared.append("Stick recalibration requested.")
+        sendControlCommand(["cmd": "calibrateSticks"])
+    }
+
+    /// Controls whether a dropped controller is reconnected automatically,
+    /// and whether this app restarts a daemon that died or hung.
+    func setAutoReconnect(_ enabled: Bool) {
+        sendControlCommand(["cmd": "setAutoReconnect", "value": enabled ? 1 : 0])
+    }
+
+    private var autoReconnectEnabled: Bool {
+        UserDefaults.standard.object(forKey: "autoReconnect") as? Bool ?? true
+    }
+
+    private func sendStoredControllerSettings() {
+        let defaults = UserDefaults.standard
+        setStickSettings(
+            deadzone: defaults.object(forKey: "deadzone") as? Double ?? 0.08,
+            sensitivity: defaults.object(forKey: "stickSensitivity") as? Double ?? 1.0
+        )
+        setAutoReconnect(autoReconnectEnabled)
+    }
+
+    // MARK: - Daemon supervision
+    //
+    // The daemon emits a heartbeat every 5 s. If it dies, or stays silent
+    // while its pipe is empty, input is dead until something restarts it, and
+    // that used to mean the user noticing and pressing Restart.
+
+    private let supervisionLock = NSLock()
+    private var lastDaemonLineUptime: TimeInterval = 0
+    private var daemonLaunchUptime: TimeInterval = 0
+    private var supervisionTimer: Timer?
+    private var recentAutomaticRestarts: [TimeInterval] = []
+
+    private static func uptimeNow() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1.0e9
+    }
+
+    /// Called on the ingest queue for every line the daemon sends.
+    private func noteDaemonLineReceived() {
+        supervisionLock.lock()
+        lastDaemonLineUptime = Self.uptimeNow()
+        supervisionLock.unlock()
+    }
+
+    private func startSupervisingDaemon() {
+        let now = Self.uptimeNow()
+        supervisionLock.lock()
+        daemonLaunchUptime = now
+        lastDaemonLineUptime = now
+        supervisionLock.unlock()
+
+        guard supervisionTimer == nil else { return }
+        let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
+            self?.checkDaemonLiveness()
+        }
+        timer.tolerance = 1.0
+        RunLoop.main.add(timer, forMode: .common)
+        supervisionTimer = timer
+    }
+
+    private func stopSupervisingDaemon() {
+        supervisionTimer?.invalidate()
+        supervisionTimer = nil
+    }
+
+    private func checkDaemonLiveness() {
+        guard isDaemonRunning, autoReconnectEnabled, daemonApplication != nil else { return }
+        let now = Self.uptimeNow()
+        supervisionLock.lock()
+        let silence = now - lastDaemonLineUptime
+        let age = now - daemonLaunchUptime
+        supervisionLock.unlock()
+        guard age > 20, silence > 20 else { return }
+
+        // Unread bytes in the pipe mean the daemon is talking and this app is
+        // the one that is behind (App Nap, a busy main thread). Only an empty
+        // pipe plus silence means the daemon itself has stopped.
+        if let descriptor = daemonStreamHandle?.fileDescriptor {
+            var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            if poll(&pollDescriptor, 1, 0) > 0, pollDescriptor.revents & Int16(POLLIN) != 0 {
+                return
+            }
+        }
+        recoverDaemon(reason: String(format: "Daemon sent nothing for %.0f seconds", silence))
+    }
+
+    /// Restarts the daemon unless it has already been restarted three times
+    /// in the last ten minutes, in which case something is persistently wrong
+    /// and looping would only hide it.
+    private func recoverDaemon(reason: String) {
+        let now = Self.uptimeNow()
+        recentAutomaticRestarts.removeAll { now - $0 > 600 }
+        guard recentAutomaticRestarts.count < 3 else {
+            TelemetryStore.shared.append("[daemon] \(reason). Not restarting again automatically; use Restart Daemon.",
+                                         level: .error)
+            markControllersDisconnected(status: "daemonStopped")
+            return
+        }
+        recentAutomaticRestarts.append(now)
+        TelemetryStore.shared.append("[daemon] \(reason). Restarting it.", level: .warning)
+        ControllerNotifier.shared.daemonRecovered(reason: reason)
+        if daemonApplication != nil || daemonProcess != nil {
+            restartDaemon()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.startDaemon()
+            }
+        }
+    }
+
     private func sendStoredRailBindings() {
         let defaults = UserDefaults.standard
         setRailBindings([
@@ -1592,10 +1843,15 @@ class DaemonBridge: ObservableObject {
         let gyroStickFullRate = defaults.object(forKey: "mouse.gyroStickFullRate") as? Double ?? 180
         let gyroStickMinimumOutput = defaults.object(forKey: "mouse.gyroStickMinimumOutput") as? Double ?? 0.12
         let gyroStickResponseCurve = defaults.object(forKey: "mouse.gyroStickResponseCurve") as? Double ?? 1
+        let gyroStickStyle = defaults.object(forKey: "mouse.gyroStickStyle") as? Int ?? 0
+        let gyroStickFullTilt = defaults.object(forKey: "mouse.gyroStickFullTilt") as? Double ?? 20
         let activationMode = GyroActivationMode(rawValue: defaults.object(forKey: "mouse.gyroActivationMode") as? Int ?? GyroActivationMode.hold.rawValue) ?? .hold
         let activationSlot1 = GyroActivationBinding(rawValue: defaults.string(forKey: "mouse.gyroActivationSlot1") ?? "zl") ?? .zl
         let activationSlot2 = GyroActivationBinding(rawValue: defaults.string(forKey: "mouse.gyroActivationSlot2") ?? "none") ?? .none
         let activationSlot3 = GyroActivationBinding(rawValue: defaults.string(forKey: "mouse.gyroActivationSlot3") ?? "none") ?? .none
+        // Read before setPointerMethod below rewrites it.
+        let gyroAimingEnabled = defaults.object(forKey: "mouse.gyroAimingEnabled") as? Bool
+            ?? (method == .gyroAiming)
         setMouseMode(mode)
         setMouseSource(opticalSource)
         setPointerMethod(method)
@@ -1603,12 +1859,16 @@ class DaemonBridge: ObservableObject {
         setGyroOutputMode(gyroOutput)
         setGyroStickSettings(fullRate: gyroStickFullRate,
                              minimumOutput: gyroStickMinimumOutput,
-                             responseCurve: gyroStickResponseCurve)
+                             responseCurve: gyroStickResponseCurve,
+                             style: gyroStickStyle,
+                             fullTilt: gyroStickFullTilt)
         setGyroActivation(mode: activationMode,
                           slot1: activationSlot1,
                           slot2: activationSlot2,
                           slot3: activationSlot3)
-        setGyroAimingEnabled(false)
+        // This used to always send false, so every daemon start (and every
+        // automatic restart) left gyro aiming silently stopped.
+        setGyroAimingEnabled(method == .gyroAiming && gyroAimingEnabled)
     }
 
     private func applyFindStatus(_ detail: String) {
@@ -1648,6 +1908,16 @@ class DaemonBridge: ObservableObject {
             try handle.close()
         } catch {
             TelemetryStore.shared.append("[control] write failed: \(error.localizedDescription)")
+        }
+    }
+
+    func setNFCScanning(_ scanning: Bool) {
+        guard scanning != isScanningNFC else { return }
+        isScanningNFC = scanning
+        if scanning {
+            scanNFC()
+        } else {
+            stopNFC()
         }
     }
 
@@ -1730,15 +2000,28 @@ class DaemonBridge: ObservableObject {
     }
 
     private func handleDaemonTerminated() {
+        // The observation must go before the NSRunningApplication it watches.
+        // Releasing the application first raised "deallocated while key value
+        // observers were still registered" and took the whole app down every
+        // time the daemon exited on its own.
+        daemonTerminationObservation?.invalidate()
+        daemonTerminationObservation = nil
         daemonApplication = nil
         daemonProcess = nil
         outputPipe = nil
         stopDaemonStream()
         isDaemonRunning = false
-        TelemetryStore.shared.append("[daemon] helper process terminated")
+        TelemetryStore.shared.append("[daemon] helper process terminated", level: .warning)
+        ControllerNotifier.shared.reset()
         if shouldRestartAfterTermination {
             shouldRestartAfterTermination = false
             startDaemon()
+        } else if autoReconnectEnabled {
+            // Nobody asked for this: stopDaemon() removes the termination
+            // observer first, so reaching here means the helper crashed or
+            // was killed. Bring it back instead of leaving input dead.
+            markControllersDisconnected(status: "daemonStopped")
+            recoverDaemon(reason: "Daemon exited unexpectedly")
         } else {
             markControllersDisconnected(status: "daemonStopped")
         }

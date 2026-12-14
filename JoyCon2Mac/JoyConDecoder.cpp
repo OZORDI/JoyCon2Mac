@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <climits>
 #include <cstdlib>
+#include <atomic>
 
 // Helper function to convert two bytes to signed 16-bit integer
 static int16_t to_signed_16(uint8_t lsb, uint8_t msb) {
@@ -21,6 +22,26 @@ struct StickCalibration {
     long long stableSumY = 0;
     bool calibrated = false;
 };
+
+// Stick tuning, set from the GUI. Atomics because the control channel and the
+// packet path are not guaranteed to share a thread.
+static const float kStickBaseGain = 1.7f;
+static std::atomic<float> g_stickDeadzone{0.08f};
+static std::atomic<float> g_stickSensitivity{1.0f};
+static std::atomic<bool> g_stickRecalibrationRequested{false};
+
+void SetStickTuning(float deadzone, float sensitivity) {
+    if (!std::isfinite(deadzone) || !std::isfinite(sensitivity)) return;
+    g_stickDeadzone.store(std::clamp(deadzone, 0.0f, 0.5f));
+    g_stickSensitivity.store(std::clamp(sensitivity, 0.25f, 3.0f));
+}
+
+float GetStickDeadzone() { return g_stickDeadzone.load(); }
+float GetStickSensitivity() { return g_stickSensitivity.load(); }
+
+void ResetStickCalibration() {
+    g_stickRecalibrationRequested.store(true);
+}
 
 static bool rawLooksLikeNeutral(int raw) {
     return raw >= 1500 && raw <= 2300;
@@ -102,6 +123,12 @@ StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, Jo
     // restarted while a stick was held, which showed up as permanent drift.
     static StickCalibration leftCalibration;
     static StickCalibration rightCalibration;
+    if (g_stickRecalibrationRequested.exchange(false)) {
+        // Forget both centres. Output stays at zero until each stick has sat
+        // still in its neutral band long enough to be measured again.
+        leftCalibration = StickCalibration();
+        rightCalibration = StickCalibration();
+    }
     StickCalibration& calibration = isLeft ? leftCalibration : rightCalibration;
 
     if (!updateStickCalibration(calibration, x_raw, y_raw)) {
@@ -117,13 +144,14 @@ StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, Jo
         y = isLeft ? tx : -tx;
     }
 
-    const float deadzone = 0.08f;
+    const float deadzone = g_stickDeadzone.load();
     if (std::abs(x) < deadzone && std::abs(y) < deadzone) {
         return { 0, 0, 0, 0 };
     }
 
-    x = std::clamp(x * 1.7f, -1.0f, 1.0f);
-    y = std::clamp(y * 1.7f, -1.0f, 1.0f);
+    const float gain = kStickBaseGain * g_stickSensitivity.load();
+    x = std::clamp(x * gain, -1.0f, 1.0f);
+    y = std::clamp(y * gain, -1.0f, 1.0f);
 
     int16_t outX = static_cast<int16_t>(x * 32767);
     int16_t outY = static_cast<int16_t>(-y * 32767);
@@ -134,7 +162,8 @@ StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, Jo
 MotionData DecodeMotion(const std::vector<uint8_t>& buffer, JoyConSide side) {
     // IMU layout and scaling from joycon2cpp README and testapp:
     //   Accel X/Y/Z at 0x30/0x32/0x34, scale 4096 raw = 1 G
-    //   Gyro  X/Y/Z at 0x36/0x38/0x3A, scale 48000 raw = 360°/s
+    //   Gyro  X/Y/Z at 0x36/0x38/0x3A, +/-2000 deg/s full scale (see
+    //   kGyroDegreesPerSecondPerCount; joycon2cpp's 48000 = 360 deg/s is wrong)
     // joycon2cpp ships raw int16 into DS4 reports; for our UI we surface
     // engineering units.
     if (buffer.size() < 0x3C) {
@@ -152,7 +181,7 @@ MotionData DecodeMotion(const std::vector<uint8_t>& buffer, JoyConSide side) {
     int16_t raw_gyro_z = to_signed_16(buffer[0x3A], buffer[0x3B]);
 
     const float accel_factor = 1.0f / 4096.0f;
-    const float gyro_factor  = 360.0f / 48000.0f;
+    const float gyro_factor  = kGyroDegreesPerSecondPerCount;
 
     MotionData motion;
     motion.accelX = raw_accel_x * accel_factor;

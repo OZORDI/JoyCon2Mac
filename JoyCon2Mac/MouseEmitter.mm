@@ -85,6 +85,7 @@ enum class GyroRateSelectionResult {
                                                deltaTime:(double *)deltaTime;
 - (void)updateGyroCalibration:(GyroPointerSample &)sample now:(double)now;
 - (void)updateGyroCalibrationState;
+- (void)saveGyroCalibrationIfDue:(double)now force:(BOOL)force;
 - (void)updateGyroMouseButtons;
 - (uint64_t)pressedGyroActivationBindingsAt:(double)now;
 - (void)updateGyroOutputActive;
@@ -100,10 +101,64 @@ static double MonotonicSeconds() {
     return static_cast<double>(time.tv_sec) + static_cast<double>(time.tv_nsec) / 1000000000.0;
 }
 
+// Timing constants, from a raw capture of both controllers (1,942 packets):
+// each Joy-Con 2 sends one input report every 30 ms (33 Hz), about 3% of
+// reports are missing at the radio (60-90 ms device-side gaps), and host
+// delivery is bursty (99th percentile 60 ms late, worst case 290 ms, followed
+// by several reports in the same millisecond).
+//
+// A sample stays usable for kGyroFreshSeconds. The integration step comes
+// from the controller's own clock and is capped at kGyroMaxStepSeconds, so a
+// late or bunched delivery neither drops motion nor inflates it. These were
+// 45.5 ms and 25 ms, tuned for an assumed 15 ms cadence: every normal step
+// was clipped from 30 ms to 25 ms (pointer 17% slow) and roughly one report
+// in twenty was thrown away as stale, resetting the pointer state.
+static const double kGyroFreshSeconds = 0.15;
+// How long a held activation button (e.g. ZL) counts as still held without a
+// new report from its controller. Host delivery can stall for up to 290 ms
+// (see above); with the 150 ms motion window a held button looked released
+// during a stall and then pressed again, which flipped Toggle on its own and
+// briefly dropped Hold.
+static const double kGyroButtonHoldSeconds = 0.35;
+static const double kGyroMaxStepSeconds = 0.10;
+
+// Maps a controller's millisecond report timestamp (bytes 0-3 of the input
+// report) onto the host's monotonic clock. The offset follows the smallest
+// host-minus-device difference seen, i.e. the least-delayed delivery, which
+// removes Bluetooth delivery jitter from every time difference below.
+// Guarded by the emitter's @synchronized(self).
+struct DeviceClock {
+    bool valid = false;
+    uint32_t lastDeviceMillis = 0;
+    double deviceSeconds = 0;   // unwrapped device time
+    double offset = 0;          // host seconds - device seconds
+};
+static DeviceClock g_deviceClockLeft;
+static DeviceClock g_deviceClockRight;
+
+static double HostTimeForDeviceMillis(DeviceClock &clock, uint32_t deviceMillis, double hostNow) {
+    const int32_t deltaMillis = static_cast<int32_t>(deviceMillis - clock.lastDeviceMillis);
+    if (!clock.valid || deltaMillis < 0 || deltaMillis > 5000) {
+        // First report, or the controller restarted its clock (reconnect).
+        clock.valid = true;
+        clock.deviceSeconds = 0;
+        clock.offset = hostNow;
+    } else {
+        clock.deviceSeconds += deltaMillis / 1000.0;
+        // Let the offset creep up slowly so crystal drift cannot pin it to a
+        // stale minimum, but snap down whenever a report arrives sooner.
+        clock.offset = std::min(clock.offset + 0.00002, hostNow - clock.deviceSeconds);
+    }
+    clock.lastDeviceMillis = deviceMillis;
+    return std::min(hostNow, clock.deviceSeconds + clock.offset);
+}
+
 static MotionData CanonicalGyroMotion(MotionData motion, JoyConSide side) {
-    // Joy-Con 2 hardware captures show both halves already use the same
-    // upright grip frame. Keep this explicit transform boundary so a future
-    // firmware revision can be corrected per-side without touching fusion.
+    // Both halves report in the same frame. Measured: with the pair moved
+    // together, every accel and gyro axis of the left correlates +0.96 to
+    // +1.00 with the same axis of the right. Keep this explicit transform
+    // boundary so a future firmware revision can be corrected per-side
+    // without touching fusion.
     (void)side;
     return motion;
 }
@@ -230,9 +285,11 @@ static int16_t QuantizedStickAxis(double value) {
 static double GyroCountsPerDegree(MouseMode mode) {
     // Relative HID counts are subsequently transformed by macOS pointer
     // acceleration. Keep device gain independent of display geometry.
-    if (mode == MouseModeSlow) return 80.0;
-    if (mode == MouseModeFast) return 160.0;
-    return 120.0;
+    // Tuned by feel when gyro rates read ~8x low; divided by the scale fix so
+    // the cursor speed is unchanged.
+    if (mode == MouseModeSlow) return 80.0 / kGyroLegacyScaleRatio;
+    if (mode == MouseModeFast) return 160.0 / kGyroLegacyScaleRatio;
+    return 120.0 / kGyroLegacyScaleRatio;
 }
 
 static bool NormalizeVector(double &x, double &y, double &z) {
@@ -261,7 +318,7 @@ static void UpdateFusedGravity(GyroPointerSample &sample, double previousTimesta
     }
 
     double dt = sample.timestamp - previousTimestamp;
-    if (previousTimestamp <= 0 || dt <= 0 || dt > 0.05) return;
+    if (previousTimestamp <= 0 || dt <= 0 || dt > kGyroFreshSeconds) return;
 
     const double degreesToRadians = M_PI / 180.0;
     const double omegaX = (sample.motion.gyroX - sample.biasX) * degreesToRadians;
@@ -298,13 +355,32 @@ static void UpdatePointerRates(GyroPointerSample &sample, JoyConSide side) {
     const double gyroX = sample.motion.gyroX - sample.biasX;
     const double gyroY = sample.motion.gyroY - sample.biasY;
     const double gyroZ = sample.motion.gyroZ - sample.biasZ;
-    const double worldYaw = gyroY * sample.gravityY + gyroZ * sample.gravityZ;
+    // "Player space" yaw (GyroWiki, Jibb Smart): the rotation rate about the
+    // world's vertical axis, using only the yaw and roll gyro axes, with its
+    // magnitude relaxed toward the local yaw/roll rate.
+    //
+    // Sign: by the right-hand rule, rotation about an axis pointing UP is
+    // positive when turning LEFT (counter-clockwise seen from above). The
+    // tracked vector points up (see GyroPointerSample), so the projection is
+    // negated to make a turn to the RIGHT positive, which is what the cursor
+    // and stick expect. The reference code gets the same result by tracking
+    // gravity as -accel, pointing down.
+    //
+    // This negation was missing. Every source therefore steered backwards
+    // left/right, and it had been patched with per-source inversions after
+    // averaging (removed 2026-12-14, once Left, Right and Fused were all
+    // confirmed correct with one global flip, which this replaces exactly).
+    //
+    // No per-side sign is needed. The right Joy-Con's IMU frame differs from
+    // the left's by a half turn about X, which flips Y and Z on both the gyro
+    // and the accelerometer, so this dot product and gyro X (pitch) come out
+    // the same for both controllers. That is why Fused can average them.
+    const double worldYaw = -(gyroY * sample.gravityY + gyroZ * sample.gravityZ);
     const double relaxedYaw = std::min(std::fabs(worldYaw) * std::sqrt(2.0),
                                        std::hypot(gyroY, gyroZ));
-    double playerYaw = worldYaw == 0 ? 0 : std::copysign(relaxedYaw, worldYaw);
-    if (side == JoyConSide::Right) {
-        playerYaw = -playerYaw;
-    }
+    (void)side;
+    const double playerYaw = worldYaw == 0 ? 0 : std::copysign(relaxedYaw, worldYaw);
+    const double playerPitch = gyroX;
 
     if (sample.rateHistoryCount == 4) {
         for (uint8_t index = 1; index < 4; ++index) {
@@ -312,7 +388,7 @@ static void UpdatePointerRates(GyroPointerSample &sample, JoyConSide side) {
         }
         sample.rateHistoryCount = 3;
     }
-    sample.rateHistory[sample.rateHistoryCount++] = {sample.timestamp, gyroX, playerYaw};
+    sample.rateHistory[sample.rateHistoryCount++] = {sample.timestamp, playerPitch, playerYaw};
 }
 
 struct PointerRates {
@@ -340,9 +416,16 @@ static PointerRates PointerRatesAt(const GyroPointerSample &sample, double times
     return {newest.pitch, newest.yaw};
 }
 
+// A requested calibration that cannot find a steady moment (the controller
+// is being waved about) gives up after this long and keeps the previous
+// offset, rather than holding the pointer indefinitely. Guarded by the
+// emitter's @synchronized(self).
+static const double kManualCalibrationTimeoutSeconds = 5.0;
+static double g_manualCalibrationDeadline = 0;
+
 static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
     return sample.valid && sample.surfaceKnown && !sample.onSurface
-        && !sample.rearmPending && now - sample.timestamp <= 0.0455;
+        && !sample.rearmPending && now - sample.timestamp <= kGyroFreshSeconds;
 }
 
 @implementation MouseEmitter
@@ -364,6 +447,8 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
         _gyroStickFullDeflectionRate = 180.0;
         _gyroStickMinimumOutput = 0.12;
         _gyroStickResponseCurve = 1.0;
+        _gyroStickStyle = 0;
+        _gyroStickFullTiltAngle = 20.0;
         _gyroActivationBinding1 = @"zl";
         _gyroActivationBinding2 = @"none";
         _gyroActivationBinding3 = @"none";
@@ -478,6 +563,21 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
     _gyroStickResponseCurve = std::clamp(value, 0.25, 4.0);
 }
 
+- (void)setGyroStickStyle:(NSInteger)value {
+    @synchronized (self) {
+        const NSInteger style = value == 1 ? 1 : 0;
+        if (style == _gyroStickStyle) return;
+        _gyroStickStyle = style;
+        _gyroStickShaper.reset();
+        _gyroTiltStick.reset();
+        _gyroRightStickX = _gyroRightStickY = 0;
+    }
+}
+
+- (void)setGyroStickFullTiltAngle:(double)value {
+    _gyroStickFullTiltAngle = std::clamp(value, 5.0, 60.0);
+}
+
 - (void)setGyroAimingEnabled:(BOOL)gyroAimingEnabled {
     if (_gyroAimingEnabled == gyroAimingEnabled) return;
     _gyroAimingEnabled = gyroAimingEnabled;
@@ -546,6 +646,10 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
 
 - (void)resetGyroAiming {
     self.gyroAimingEnabled = NO;
+    [self clearGyroActivationState];
+}
+
+- (void)clearGyroActivationState {
     _gyroToggleLatched = NO;
     _gyroActivationPressedBindings = 0;
     _gyroOutputActive = NO;
@@ -560,12 +664,15 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
 
 - (void)requestGyroCalibration {
     @synchronized (self) {
-        self.gyroAimingEnabled = NO;
+        // Aiming stays enabled. Output is held while the manual pass runs
+        // (see emitGyroPointerForPacketSide) and resumes by itself; this
+        // used to switch aiming off and leave it off.
         const double now = MonotonicSeconds();
-        const bool leftFresh = _gyroLeft.valid && now - _gyroLeft.timestamp <= 0.0455;
-        const bool rightFresh = _gyroRight.valid && now - _gyroRight.timestamp <= 0.0455;
+        const bool leftFresh = _gyroLeft.valid && now - _gyroLeft.timestamp <= kGyroFreshSeconds;
+        const bool rightFresh = _gyroRight.valid && now - _gyroRight.timestamp <= kGyroFreshSeconds;
         _gyroLeft.manualPending = leftFresh;
         _gyroRight.manualPending = rightFresh;
+        g_manualCalibrationDeadline = now + kManualCalibrationTimeoutSeconds;
         if (_gyroLeft.manualPending) {
             _gyroLeft.stationaryStart = 0;
             _gyroLeft.stationarySamples = 0;
@@ -595,7 +702,7 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
             ? _gyroButtonStateLeft : _gyroButtonStateRight;
         const double timestamp = resolved.side == JoyConSide::Left
             ? _gyroButtonTimestampLeft : _gyroButtonTimestampRight;
-        const bool fresh = timestamp > 0 && now >= timestamp && now - timestamp <= 0.0455;
+        const bool fresh = timestamp > 0 && now >= timestamp && now - timestamp <= kGyroButtonHoldSeconds;
         if (fresh && (buttonState & resolved.mask) != 0) {
             pressedBindings |= GyroActivationBindingBit(resolved.id);
         }
@@ -606,15 +713,23 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
 - (void)processGyroMotion:(MotionData)motion
                      side:(JoyConSide)side
               buttonState:(uint32_t)buttonState
-             stickReading:(StickData)stickReading {
+             stickReading:(StickData)stickReading
+             deviceMillis:(uint32_t)deviceMillis {
     const double now = MonotonicSeconds();
     @synchronized (self) {
         GyroPointerSample &sample = side == JoyConSide::Left ? _gyroLeft : _gyroRight;
         const double previousTimestamp = sample.timestamp;
         sample.motion = CanonicalGyroMotion(motion, side);
-        sample.timestamp = now;
+        DeviceClock &deviceClock = side == JoyConSide::Left ? g_deviceClockLeft : g_deviceClockRight;
+        sample.timestamp = HostTimeForDeviceMillis(deviceClock, deviceMillis, now);
         sample.valid = true;
         [self updateGyroCalibration:sample now:now];
+        if (sample.manualPending && now > g_manualCalibrationDeadline) {
+            sample.manualPending = false;
+            sample.stationaryStart = 0;
+            sample.stationarySamples = 0;
+            sample.sumX = sample.sumY = sample.sumZ = 0;
+        }
         UpdateFusedGravity(sample, previousTimestamp);
         UpdatePointerRates(sample, side);
 
@@ -627,7 +742,7 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
                                                  + m.gyroY * m.gyroY
                                                  + m.gyroZ * m.gyroZ);
             const bool settled = std::fabs(accelMagnitude - 1.0) < 0.18
-                              && gyroMagnitude < 8.0;
+                              && gyroMagnitude < 8.0 * kGyroLegacyScaleRatio;
             if (settled) {
                 if (sample.rearmStillStart == 0) sample.rearmStillStart = now;
                 if (now - sample.rearmStillStart >= 0.15) {
@@ -681,16 +796,50 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
     const double gyroMagnitude = std::sqrt(m.gyroX * m.gyroX
                                          + m.gyroY * m.gyroY
                                          + m.gyroZ * m.gyroZ);
-    const double gyroLimit = sample.manualPending ? 5.0 : 0.5;
-    const bool stationary = std::fabs(accelMagnitude - 1.0) < 0.12
-                         && gyroMagnitude < gyroLimit;
-    if (sample.biasValid && !sample.manualPending
-        && (!sample.surfaceKnown || !sample.onSurface)) {
-        sample.stationaryStart = 0;
-        sample.stationarySamples = 0;
-        sample.sumX = sample.sumY = sample.sumZ = 0;
-        return;
+    // "Stationary" means the readings are steady, not that they are near
+    // zero: what is measured here is the sensor's zero-rate offset (about
+    // 0.2-0.7 deg/s on these Joy-Cons, very stable over minutes), so the
+    // magnitude limit only has to reject real motion.
+    //
+    // Three cases:
+    //  - Manual (Calibrate button): the user is told to hold still; average
+    //    1.5 s so hand tremor, which is zero-mean, cancels out.
+    //  - Initial (no offset yet): must finish even if the Joy-Con is never put
+    //    down, or stick output stays off; same tolerance, 1 s.
+    //  - Refine (offset known): keep it accurate from then on. Runs whenever
+    //    the Joy-Con is genuinely still (set down on a desk, or held very
+    //    steadily), anywhere, not only when the optical sensor sees a surface.
+    //    Strict limits, at ~4x the sensor's 0.11 deg/s noise, so a hand
+    //    holding a tilt or a slow deliberate turn is not mistaken for offset.
+    //
+    // Tilt-to-stick integrates whatever offset error is left, so 0.5 deg/s of
+    // error moved the stick a quarter of the way in 10 s and the user had to
+    // keep pressing Calibrate. The old version measured only 0.75 s, accepted
+    // up to 12 deg/s of movement while calibrating, and after the first
+    // calibration only re-measured on a surface, which in practice was never.
+    //
+    // Manual and initial are deliberately tolerant so they finish within a
+    // few seconds even in the hand (in-hand wobble is ~3 deg/s); averaging
+    // cancels most of it, refinement removes the rest once the Joy-Con rests,
+    // and the result is saved so the next connect skips calibration entirely.
+    const bool refining = sample.biasValid && !sample.manualPending;
+    const double magnitudeLimit = refining ? 5.0 : 30.0;
+    const double spreadLimit = sample.manualPending ? 3.0 : (refining ? 0.5 : 4.0);
+    const double windowSeconds = sample.manualPending ? 1.5 : 1.0;
+    // Refinement only corrects small residuals; a larger difference is slow
+    // motion, not offset.
+    const double maxRefineCorrection = 3.0;
+
+    bool steady = true;
+    if (sample.stationarySamples > 0) {
+        const double count = static_cast<double>(sample.stationarySamples);
+        steady = std::fabs(m.gyroX - sample.sumX / count) <= spreadLimit
+              && std::fabs(m.gyroY - sample.sumY / count) <= spreadLimit
+              && std::fabs(m.gyroZ - sample.sumZ / count) <= spreadLimit;
     }
+    const bool stationary = std::fabs(accelMagnitude - 1.0) < 0.12
+                         && gyroMagnitude < magnitudeLimit
+                         && steady;
     if (!stationary) {
         sample.stationaryStart = 0;
         sample.stationarySamples = 0;
@@ -704,34 +853,94 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
     sample.sumZ += m.gyroZ;
     sample.stationarySamples += 1;
 
-    if (now - sample.stationaryStart < 0.75 || sample.stationarySamples < 20) return;
+    if (now - sample.stationaryStart < windowSeconds || sample.stationarySamples < 20) return;
 
     const float averageX = static_cast<float>(sample.sumX / sample.stationarySamples);
     const float averageY = static_cast<float>(sample.sumY / sample.stationarySamples);
     const float averageZ = static_cast<float>(sample.sumZ / sample.stationarySamples);
-    if (sample.biasValid && !sample.manualPending) {
-        sample.biasX = sample.biasX * 0.9f + averageX * 0.1f;
-        sample.biasY = sample.biasY * 0.9f + averageY * 0.1f;
-        sample.biasZ = sample.biasZ * 0.9f + averageZ * 0.1f;
-    } else {
-        sample.biasX = averageX;
-        sample.biasY = averageY;
-        sample.biasZ = averageZ;
-    }
-    sample.biasValid = true;
-    sample.manualPending = false;
     sample.stationaryStart = now;
     sample.stationarySamples = 0;
     sample.sumX = sample.sumY = sample.sumZ = 0;
+
+    if (refining) {
+        if (std::fabs(averageX - sample.biasX) > maxRefineCorrection
+            || std::fabs(averageY - sample.biasY) > maxRefineCorrection
+            || std::fabs(averageZ - sample.biasZ) > maxRefineCorrection) {
+            return;
+        }
+        // Each second of stillness moves the offset 30% of the way, so a
+        // couple of seconds on the desk corrects it.
+        sample.biasX += (averageX - sample.biasX) * 0.3f;
+        sample.biasY += (averageY - sample.biasY) * 0.3f;
+        sample.biasZ += (averageZ - sample.biasZ) * 0.3f;
+        [self saveGyroCalibrationIfDue:now force:NO];
+        return;
+    }
+    sample.biasX = averageX;
+    sample.biasY = averageY;
+    sample.biasZ = averageZ;
+    sample.biasValid = true;
+    sample.manualPending = false;
+    [self saveGyroCalibrationIfDue:now force:YES];
+}
+
+// The offsets are stable for minutes to days, so keep them between runs: on
+// the next connect the saved values are used at once (no "Calibrating"), and
+// refinement keeps them accurate. One line per side: "L x y z" / "R x y z",
+// deg/s in the emitter's canonical frame.
+static NSString *GyroCalibrationLine(char side, const GyroPointerSample &sample) {
+    return [NSString stringWithFormat:@"%c %.5f %.5f %.5f\n", side,
+            sample.biasX, sample.biasY, sample.biasZ];
+}
+
+- (void)loadGyroCalibrationFromPath:(NSString *)path {
+    @synchronized (self) {
+        _gyroCalibrationPath = [path copy];
+        NSString *contents = [NSString stringWithContentsOfFile:path
+                                                       encoding:NSUTF8StringEncoding
+                                                          error:nil];
+        if (!contents) return;
+        for (NSString *line in [contents componentsSeparatedByString:@"\n"]) {
+            char side = 0;
+            float x = 0, y = 0, z = 0;
+            if (sscanf(line.UTF8String, " %c %f %f %f", &side, &x, &y, &z) != 4) continue;
+            // A saved offset this large is not an offset; ignore it.
+            if (std::fabs(x) > 5 || std::fabs(y) > 5 || std::fabs(z) > 5) continue;
+            GyroPointerSample *sample = side == 'L' ? &_gyroLeft : side == 'R' ? &_gyroRight : nullptr;
+            if (!sample) continue;
+            sample->biasX = x;
+            sample->biasY = y;
+            sample->biasZ = z;
+            sample->biasValid = true;
+        }
+        [self updateGyroCalibrationState];
+    }
+}
+
+- (void)saveGyroCalibrationIfDue:(double)now force:(BOOL)force {
+    if (_gyroCalibrationPath.length == 0) return;
+    if (!force && now - _gyroCalibrationSavedAt < 30.0) return;
+    _gyroCalibrationSavedAt = now;
+    NSMutableString *contents = [NSMutableString string];
+    if (_gyroLeft.biasValid) [contents appendString:GyroCalibrationLine('L', _gyroLeft)];
+    if (_gyroRight.biasValid) [contents appendString:GyroCalibrationLine('R', _gyroRight)];
+    NSString *path = _gyroCalibrationPath;
+    // Off the input path: this runs inside the per-packet lock.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [contents writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    });
 }
 
 - (void)updateGyroCalibrationState {
     const bool anySample = _gyroLeft.valid || _gyroRight.valid;
     bool needsLeft = _gyroSource != GyroMouseSourceRight && _gyroLeft.valid;
     bool needsRight = _gyroSource != GyroMouseSourceLeft && _gyroRight.valid;
+    // No motion data yet is not "calibrating": nothing is being measured, and
+    // the status sat on "Calibrating" whenever the Joy-Cons were asleep or
+    // reconnecting. Output is off in that case anyway (no usable samples).
+    (void)anySample;
     _gyroCalibrating = (needsLeft && (!_gyroLeft.biasValid || _gyroLeft.manualPending))
-                    || (needsRight && (!_gyroRight.biasValid || _gyroRight.manualPending))
-                    || !anySample;
+                    || (needsRight && (!_gyroRight.biasValid || _gyroRight.manualPending));
 }
 
 - (void)updateGyroMouseButtons {
@@ -743,8 +952,8 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
     const double now = MonotonicSeconds();
     const bool useLeft = _gyroSource != GyroMouseSourceRight;
     const bool useRight = _gyroSource != GyroMouseSourceLeft;
-    const bool leftFresh = now - _gyroButtonTimestampLeft <= 0.0455;
-    const bool rightFresh = now - _gyroButtonTimestampRight <= 0.0455;
+    const bool leftFresh = now - _gyroButtonTimestampLeft <= kGyroFreshSeconds;
+    const bool rightFresh = now - _gyroButtonTimestampRight <= kGyroFreshSeconds;
     const BOOL leftClick = (useLeft && leftFresh && (_gyroButtonStateLeft & BTN_LEFT_L))
                         || (useRight && rightFresh && (_gyroButtonStateRight & BTN_RIGHT_R));
     const BOOL rightClick = (useLeft && leftFresh && (_gyroButtonStateLeft & BTN_LEFT_ZL))
@@ -809,6 +1018,7 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
     }
 
     const bool clockChanged = !_gyroEmitClockValid || _gyroEmitClockSide != clockSide;
+    const double clockTimestamp = (clockSide == JoyConSide::Left ? _gyroLeft : _gyroRight).timestamp;
     _gyroEmitClockSide = clockSide;
     _gyroEmitClockValid = YES;
     if (side != clockSide) {
@@ -848,15 +1058,19 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
     } else {
         _gyroActiveSourceName = first == &_gyroLeft ? @"left" : @"right";
     }
+    // No per-source sign corrections: UpdatePointerRates produces rates in one
+    // frame for both controllers (turn right = +yaw, tilt up = +pitch).
     if (rates) *rates = selectedRates;
 
     double dt = 0;
     if (!clockChanged && _gyroLastEmitTimestamp > 0) {
-        dt = now - _gyroLastEmitTimestamp;
-        if (dt <= 0 || dt > 0.0455) dt = 0;
-        else dt = std::min(dt, 0.025);
+        // Step by the clock controller's own report time, not by when the
+        // host happened to deliver the report.
+        dt = clockTimestamp - _gyroLastEmitTimestamp;
+        if (dt <= 0 || dt > kGyroFreshSeconds) dt = 0;
+        else dt = std::min(dt, kGyroMaxStepSeconds);
     }
-    _gyroLastEmitTimestamp = now;
+    _gyroLastEmitTimestamp = clockTimestamp;
     if (deltaTime) *deltaTime = dt;
     return GyroRateSelectionResult::Ready;
 }
@@ -882,6 +1096,16 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
         return;
     }
     if (result == GyroRateSelectionResult::NotClockPacket) return;
+    // Hold the pointer while a requested calibration is measuring, so the
+    // user is not fighting drift from the offset that is about to be replaced.
+    const bool manualCalibrationRunning =
+        (_gyroSource != GyroMouseSourceRight && _gyroLeft.manualPending)
+        || (_gyroSource != GyroMouseSourceLeft && _gyroRight.manualPending);
+    if (manualCalibrationRunning) {
+        _gyroFractionX = _gyroFractionY = 0;
+        _gyroScrollAccumulator = 0;
+        return;
+    }
     if (dt <= 0) {
         _gyroFractionX = _gyroFractionY = 0;
         _gyroScrollAccumulator = 0;
@@ -890,9 +1114,9 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
 
     int scroll = 0;
     const bool useLeftStick = _gyroSource != GyroMouseSourceRight
-                           && now - _gyroStickTimestampLeft <= 0.0455;
+                           && now - _gyroStickTimestampLeft <= kGyroFreshSeconds;
     const bool useRightStick = _gyroSource != GyroMouseSourceLeft
-                            && now - _gyroStickTimestampRight <= 0.0455;
+                            && now - _gyroStickTimestampRight <= kGyroFreshSeconds;
     int stickY = 0;
     if (useLeftStick) stickY = _gyroStickLeft.y;
     if (useRightStick && std::abs((int)_gyroStickRight.y) > std::abs(stickY)) {
@@ -924,45 +1148,72 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
 }
 
 - (void)updateGyroRightStickForPacketSide:(JoyConSide)side now:(double)now {
+    // The mouse Speed preset (including Off) applies to the cursor only. It is
+    // hidden in Right Stick mode, so it must not be able to switch this off.
     if (_pointerMethod != PointerMethodGyro || !_gyroOutputActive
-        || _gyroOutputMode != GyroOutputModeRightStick || _currentMode == MouseModeOff) {
+        || _gyroOutputMode != GyroOutputModeRightStick) {
         _gyroRightStickX = _gyroRightStickY = 0;
+        _gyroStickShaper.reset();
+        _gyroTiltStick.reset();
         return;
     }
 
     PointerRates rates = {0, 0};
+    double dt = 0;
     const GyroRateSelectionResult result =
-        [self selectGyroRatesForPacketSide:side now:now rates:&rates deltaTime:nullptr];
+        [self selectGyroRatesForPacketSide:side now:now rates:&rates deltaTime:&dt];
     if (result == GyroRateSelectionResult::NotClockPacket) return;
+    // A Bluetooth stall makes motion briefly unavailable. In tilt mode the
+    // stick position is accumulated, so clearing it here snapped the stick to
+    // centre while the Joy-Con was still held at an angle. Hold the current
+    // position until motion resumes; only calibration (or releasing aim,
+    // above) starts a new centre.
+    if (result == GyroRateSelectionResult::Unavailable && !_gyroCalibrating
+        && _gyroStickStyle == 0) {
+        return;
+    }
     if (result == GyroRateSelectionResult::Unavailable || _gyroCalibrating) {
         _gyroRightStickX = _gyroRightStickY = 0;
+        _gyroStickShaper.reset();
+        _gyroTiltStick.reset();
         return;
     }
 
-    const double inputX = rates.yaw;
-    const double inputY = -rates.pitch;
-    const double magnitude = std::hypot(inputX, inputY);
-    static const double activationRate = 0.75;
-    if (magnitude <= activationRate) {
-        _gyroRightStickX = _gyroRightStickY = 0;
+    if (_gyroStickStyle == 0) {
+        GyroTiltSettings tilt;
+        tilt.fullTiltAngle = _gyroStickFullTiltAngle;
+        tilt.minimumOutput = _gyroStickMinimumOutput;
+        tilt.responseCurve = _gyroStickResponseCurve;
+        _gyroTiltStick.process(rates.yaw, -rates.pitch, dt, tilt,
+                               _gyroRightStickX, _gyroRightStickY);
         return;
     }
 
-    const double normalizedRate = std::clamp(
-        (magnitude - activationRate) / (_gyroStickFullDeflectionRate - activationRate),
-        0.0, 1.0);
-    const double curvedRate = std::pow(normalizedRate, _gyroStickResponseCurve);
-    const double outputMagnitude = _gyroStickMinimumOutput
-        + (1.0 - _gyroStickMinimumOutput) * curvedRate;
-    _gyroRightStickX = inputX / magnitude * outputMagnitude;
-    _gyroRightStickY = inputY / magnitude * outputMagnitude;
+    GyroStickSettings settings;
+    settings.fullDeflectionRate = _gyroStickFullDeflectionRate;
+    settings.minimumOutput = _gyroStickMinimumOutput;
+    settings.responseCurve = _gyroStickResponseCurve;
+    _gyroStickShaper.process(rates.yaw, -rates.pitch, settings,
+                             _gyroRightStickX, _gyroRightStickY);
+}
+
+- (GyroDebugState)gyroDebugState {
+    @synchronized (self) {
+        GyroDebugState state = {};
+        state.aimingEnabled = _gyroAimingEnabled;
+        state.outputActive = _gyroOutputActive;
+        state.calibrating = _gyroCalibrating;
+        state.pressedBindings = _gyroActivationPressedBindings;
+        state.gyroStickX = _gyroRightStickX;
+        state.gyroStickY = _gyroRightStickY;
+        return state;
+    }
 }
 
 - (StickData)composeGyroRightStickWithPhysical:(StickData)physicalStick {
     @synchronized (self) {
         if (_pointerMethod != PointerMethodGyro || !_gyroOutputActive
-            || _gyroOutputMode != GyroOutputModeRightStick
-            || _currentMode == MouseModeOff || _gyroCalibrating) {
+            || _gyroOutputMode != GyroOutputModeRightStick || _gyroCalibrating) {
             return physicalStick;
         }
 

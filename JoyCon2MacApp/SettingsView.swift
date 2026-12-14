@@ -9,29 +9,60 @@ struct SettingsView: View {
     @AppStorage("logLevel") private var logLevel = "Info"
     @AppStorage("deadzone") private var deadzone: Double = 0.08
     @AppStorage("stickSensitivity") private var stickSensitivity: Double = 1.0
+    @State private var loginItemMessage: String?
     
     var body: some View {
         Form {
-            Section("General") {
-                Toggle("Launch at Login", isOn: $launchAtLogin)
-                    .help("Automatically start JoyCon2Mac when you log in")
-                
-                Toggle("Auto-Reconnect", isOn: $autoReconnect)
-                    .help("Automatically reconnect to paired controllers")
-                
-                Toggle("Show Notifications", isOn: $showNotifications)
-                    .help("Show notifications when controllers connect/disconnect")
+            Section {
+                // The system owns login-item state (it can also be changed in
+                // System Settings), so the toggle reads it back rather than
+                // trusting the stored preference.
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { enabled in
+                        loginItemMessage = LoginItem.setEnabled(enabled)
+                        launchAtLogin = LoginItem.isEnabled
+                    }
+                ))
+                .help("Automatically start JoyCon2Mac when you log in")
+
+                Toggle("Auto-Reconnect", isOn: Binding(
+                    get: { autoReconnect },
+                    set: { enabled in
+                        autoReconnect = enabled
+                        daemonBridge.setAutoReconnect(enabled)
+                    }
+                ))
+                .help("Reconnect controllers that drop, and restart the daemon if it stops or hangs")
+
+                Toggle("Show Notifications", isOn: Binding(
+                    get: { showNotifications },
+                    set: { enabled in
+                        showNotifications = enabled
+                        if enabled {
+                            ControllerNotifier.shared.requestAuthorizationIfNeeded()
+                        }
+                    }
+                ))
+                .help("Show notifications when controllers connect/disconnect")
+            } header: {
+                Text("General")
+            } footer: {
+                if let loginItemMessage {
+                    Text(loginItemMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            
+            .onAppear {
+                launchAtLogin = LoginItem.isEnabled
+            }
+
             Section("Daemon") {
-                HStack {
-                    Text("Status:")
-                    Spacer()
-                    Circle()
-                        .fill(daemonBridge.isDaemonRunning ? Color.green : Color.red)
-                        .frame(width: 10, height: 10)
-                    Text(daemonBridge.isDaemonRunning ? "Running" : "Stopped")
-                        .foregroundColor(.secondary)
+                LabeledContent("Status") {
+                    StatusBadge(title: daemonBridge.isDaemonRunning ? "Running" : "Stopped",
+                                color: daemonBridge.isDaemonRunning ? .green : .red)
                 }
                 
                 Picker("Log Level", selection: $logLevel) {
@@ -40,6 +71,7 @@ struct SettingsView: View {
                     Text("Info").tag("Info")
                     Text("Debug").tag("Debug")
                 }
+                .help("Lowest severity kept in the log. Applies to new lines; Debug includes every Bluetooth command and packet sample.")
                 
                 HStack {
                     Button("Restart Daemon") {
@@ -97,24 +129,44 @@ struct SettingsView: View {
             }
             
             Section("Controller") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Deadzone: \(deadzone, specifier: "%.2f")")
-                    Slider(value: $deadzone, in: 0.0...0.3, step: 0.01)
+                LabeledContent {
+                    HStack(spacing: 12) {
+                        Slider(value: stickBinding($deadzone, step: 0.01), in: 0.0...0.3)
+                            .labelsHidden()
+                            .frame(minWidth: 140, idealWidth: 220, maxWidth: 260)
+                        Text("\(deadzone, specifier: "%.2f")")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 48, alignment: .trailing)
+                    }
+                } label: {
+                    Text("Deadzone")
                     Text("Ignore small stick movements below this threshold")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
-                
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Stick Sensitivity: \(stickSensitivity, specifier: "%.2f")x")
-                    Slider(value: $stickSensitivity, in: 0.5...2.0, step: 0.1)
+
+                LabeledContent {
+                    HStack(spacing: 12) {
+                        Slider(value: stickBinding($stickSensitivity, step: 0.1), in: 0.5...2.0)
+                            .labelsHidden()
+                            .frame(minWidth: 140, idealWidth: 220, maxWidth: 260)
+                        Text("\(stickSensitivity, specifier: "%.2f")x")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 48, alignment: .trailing)
+                    }
+                } label: {
+                    Text("Stick Sensitivity")
                     Text("Adjust analog stick response curve")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
                 
-                Button("Calibrate Sticks") {
-                    // Open calibration wizard
+                LabeledContent {
+                    Button("Calibrate Sticks") {
+                        daemonBridge.calibrateSticks()
+                    }
+                    .disabled(!daemonBridge.isDaemonRunning)
+                } label: {
+                    Text("Stick Centre")
+                    Text("Let go of both sticks, then calibrate. Use this if a stick drifts.")
                 }
             }
             
@@ -122,7 +174,7 @@ struct SettingsView: View {
                 SettingsActionRow(
                     icon: "square.and.arrow.up",
                     title: "Export Configuration",
-                    subtitle: "Save current preferences as JSON.",
+                    subtitle: "Save every preference, including mouse and rail-button settings, as JSON.",
                     buttonTitle: "Export",
                     role: nil,
                     action: exportConfig
@@ -137,17 +189,6 @@ struct SettingsView: View {
                     action: importConfig
                 )
 
-                Divider()
-
-                SettingsActionRow(
-                    icon: "gamecontroller",
-                    title: "Paired Controllers",
-                    subtitle: "Remove saved Joy-Con pairing records.",
-                    buttonTitle: "Clear",
-                    role: .destructive,
-                    action: clearPairedControllers
-                )
-
                 SettingsActionRow(
                     icon: "arrow.counterclockwise",
                     title: "Defaults",
@@ -159,19 +200,8 @@ struct SettingsView: View {
             }
             
             Section("About") {
-                HStack {
-                    Text("Version:")
-                    Spacer()
-                    Text("1.0.0")
-                        .foregroundColor(.secondary)
-                }
-                
-                HStack {
-                    Text("Build:")
-                    Spacer()
-                    Text("2026.05.05")
-                        .foregroundColor(.secondary)
-                }
+                LabeledContent("Version", value: "1.0.0")
+                LabeledContent("Build", value: "2026.05.05")
                 
                 Link("GitHub Repository", destination: URL(string: "https://github.com/OZORDI/JoyCon2Mac")!)
                 
@@ -183,96 +213,120 @@ struct SettingsView: View {
     }
     
     func showLogs() {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Daemon Logs"
-        window.contentView = NSHostingView(rootView: LogsView().environmentObject(daemonBridge))
-        window.center()
-        window.makeKeyAndOrderFront(nil)
+        LogsWindow.show(daemonBridge: daemonBridge)
     }
-    
+
+    /// Writes a slider value, snapped to `step`, and pushes both stick
+    /// settings to the daemon so the change is felt immediately.
+    private func stickBinding(_ value: Binding<Double>, step: Double) -> Binding<Double> {
+        Binding(
+            get: { value.wrappedValue },
+            set: {
+                value.wrappedValue = ($0 / step).rounded() * step
+                daemonBridge.setStickSettings(deadzone: deadzone, sensitivity: stickSensitivity)
+            }
+        )
+    }
+
+    /// Every preference the app stores, by key prefix or exact name. Export
+    /// and import used to cover only this pane, silently leaving out the
+    /// mouse, gyro and rail-button settings.
+    private static let exportedKeys: Set<String> = [
+        "autoReconnect", "showNotifications", "sdlOnlyMode", "logLevel",
+        "deadzone", "stickSensitivity"
+    ]
+    private static let exportedPrefixes = ["mouse.", "railBinding."]
+
+    private static func isExportedKey(_ key: String) -> Bool {
+        exportedKeys.contains(key) || exportedPrefixes.contains(where: key.hasPrefix)
+    }
+
+    private func currentConfiguration() -> [String: Any] {
+        var config: [String: Any] = [
+            "autoReconnect": autoReconnect,
+            "showNotifications": showNotifications,
+            "sdlOnlyMode": sdlOnlyMode,
+            "logLevel": logLevel,
+            "deadzone": deadzone,
+            "stickSensitivity": stickSensitivity
+        ]
+        for (key, value) in UserDefaults.standard.dictionaryRepresentation()
+        where Self.exportedPrefixes.contains(where: key.hasPrefix) {
+            if value is String || value is NSNumber {
+                config[key] = value
+            }
+        }
+        return config
+    }
+
     func exportConfig() {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "joycon2mac_config.json"
         panel.allowedContentTypes = [.json]
-        
+
         panel.begin { response in
-            if response == .OK, let url = panel.url {
-                // Export configuration
-                let config: [String: Any] = [
-                    "launchAtLogin": launchAtLogin,
-                    "autoReconnect": autoReconnect,
-                    "showNotifications": showNotifications,
-                    "sdlOnlyMode": sdlOnlyMode,
-                    "logLevel": logLevel,
-                    "deadzone": deadzone,
-                    "stickSensitivity": stickSensitivity
-                ]
-                
-                if let data = try? JSONSerialization.data(withJSONObject: config, options: .prettyPrinted) {
-                    try? data.write(to: url)
-                }
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let data = try JSONSerialization.data(withJSONObject: currentConfiguration(),
+                                                      options: [.prettyPrinted, .sortedKeys])
+                try data.write(to: url, options: .atomic)
+            } catch {
+                presentError("Could not export the configuration.", error)
             }
         }
     }
-    
+
     func importConfig() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
-        
+
         panel.begin { response in
-            if response == .OK, let url = panel.url {
-                // Import configuration
-                if let data = try? Data(contentsOf: url),
-                   let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    launchAtLogin = config["launchAtLogin"] as? Bool ?? false
-                    autoReconnect = config["autoReconnect"] as? Bool ?? true
-                    showNotifications = config["showNotifications"] as? Bool ?? true
-                    sdlOnlyMode = config["sdlOnlyMode"] as? Bool ?? false
-                    daemonBridge.setSDLOnlyMode(sdlOnlyMode)
-                    logLevel = config["logLevel"] as? String ?? "Info"
-                    deadzone = config["deadzone"] as? Double ?? 0.08
-                    stickSensitivity = config["stickSensitivity"] as? Double ?? 1.0
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let data = try Data(contentsOf: url)
+                guard let config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw CocoaError(.fileReadCorruptFile)
                 }
+                // Only known keys with plain values are accepted, so a file
+                // from elsewhere cannot plant arbitrary preferences.
+                let defaults = UserDefaults.standard
+                for (key, value) in config where Self.isExportedKey(key) {
+                    if value is String || value is NSNumber {
+                        defaults.set(value, forKey: key)
+                    }
+                }
+                // The daemon reads all of these when it starts.
+                daemonBridge.restartDaemon()
+            } catch {
+                presentError("Could not import that configuration file.", error)
             }
         }
     }
-    
-    func clearPairedControllers() {
+
+    private func presentError(_ message: String, _ error: Error) {
         let alert = NSAlert()
-        alert.messageText = "Clear Paired Controllers?"
-        alert.informativeText = "This will remove all paired controllers. You'll need to pair them again."
+        alert.messageText = message
+        alert.informativeText = error.localizedDescription
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Clear")
-        alert.addButton(withTitle: "Cancel")
-        
-        if alert.runModal() == .alertFirstButtonReturn {
-            // Clear paired controllers from UserDefaults
-            UserDefaults.standard.removeObject(forKey: "PairedControllers")
-        }
+        alert.runModal()
     }
-    
+
     func resetToDefaults() {
         let alert = NSAlert()
         alert.messageText = "Reset to Defaults?"
-        alert.informativeText = "This will reset all settings to their default values."
+        alert.informativeText = "This will reset all settings, including mouse and rail-button settings, to their default values and restart the daemon."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Reset")
         alert.addButton(withTitle: "Cancel")
-        
+
         if alert.runModal() == .alertFirstButtonReturn {
-            launchAtLogin = false
-            autoReconnect = true
-            showNotifications = true
-            sdlOnlyMode = false
-            daemonBridge.setSDLOnlyMode(false)
-            logLevel = "Info"
-            deadzone = 0.08
-            stickSensitivity = 1.0
+            let defaults = UserDefaults.standard
+            for key in defaults.dictionaryRepresentation().keys where Self.isExportedKey(key) {
+                defaults.removeObject(forKey: key)
+            }
+            loginItemMessage = LoginItem.setEnabled(false)
+            launchAtLogin = LoginItem.isEnabled
+            daemonBridge.restartDaemon()
         }
     }
 }
@@ -291,10 +345,8 @@ struct SettingsActionRow: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundColor(role == .destructive ? .red : .accentColor)
                 .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill((role == .destructive ? Color.red : Color.accentColor).opacity(0.12))
-                )
+                .background((role == .destructive ? Color.red : Color.accentColor).opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -315,18 +367,58 @@ struct SettingsActionRow: View {
     }
 }
 
+/// The log window. One instance, reused: the old code created an unowned
+/// NSWindow on every click, which stacked up duplicate windows.
+enum LogsWindow {
+    private static var window: NSWindow?
+
+    static func show(daemonBridge: DaemonBridge) {
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Daemon Logs"
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: LogsView().environmentObject(daemonBridge))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.window = window
+    }
+}
+
 struct LogsView: View {
     @ObservedObject private var telemetry = TelemetryStore.shared
 
     var body: some View {
-        VStack(spacing: 0) {
+        ScrollView {
+            ScrollViewReader { proxy in
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(telemetry.displayedOutput)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding()
+                        .id("bottom")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onChange(of: telemetry.telemetryLineCount) { _ in
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("JoyCon2Mac Telemetry")
                         .font(.headline)
                     Text("Live, memory-only event history")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Copy") {
@@ -337,25 +429,7 @@ struct LogsView: View {
                 }
             }
             .padding(12)
-
-            Divider()
-
-            ScrollView {
-                ScrollViewReader { proxy in
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(telemetry.displayedOutput)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding()
-                            .id("bottom")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .onChange(of: telemetry.telemetryLineCount) { _ in
-                        proxy.scrollTo("bottom", anchor: .bottom)
-                    }
-                }
-            }
-            .background(Color(NSColor.textBackgroundColor))
+            .background(.bar)
         }
     }
 }

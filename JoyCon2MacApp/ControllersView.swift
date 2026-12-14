@@ -2,10 +2,11 @@ import SwiftUI
 
 struct ControllersView: View {
     @EnvironmentObject var daemonBridge: DaemonBridge
-    @EnvironmentObject var controllerStore: ControllerStore
+    // Status, battery and packet totals: the low-rate store is plenty.
+    @EnvironmentObject var controllerStore: ControllerOverviewStore
 
     private let columns = [
-        GridItem(.adaptive(minimum: 300, maximum: 420), spacing: 14, alignment: .top)
+        GridItem(.adaptive(minimum: 300, maximum: 460), spacing: Layout.sectionSpacing, alignment: .top)
     ]
 
     var body: some View {
@@ -13,40 +14,27 @@ struct ControllersView: View {
             if controllerStore.controllers.isEmpty {
                 emptyState
             } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+                DetailPage {
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: Layout.sectionSpacing) {
                         ForEach(controllerStore.controllers) { controller in
                             ControllerCard(controller: controller)
                         }
                     }
-                    .padding(20)
                 }
             }
         }
     }
 
     private var emptyState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .font(.system(size: 48, weight: .medium))
-                .foregroundColor(.secondary)
-
-            Text("No Controllers Connected")
-                .font(.title3)
-                .fontWeight(.semibold)
-
-            Text("Hold SYNC on each Joy-Con 2.")
-                .font(.body)
-                .foregroundColor(.secondary)
-
+        EmptyState("No Controllers Connected",
+                   systemImage: "dot.radiowaves.left.and.right",
+                   message: "Hold SYNC on each Joy-Con 2.") {
             Button {
                 daemonBridge.restartDaemon()
             } label: {
                 Label("Restart Scan", systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -122,11 +110,12 @@ struct ControllerCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Card {
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: controller.side == "right" ? "r.circle.fill" : "l.circle.fill")
-                    .font(.title2)
-                    .foregroundColor(.accentColor)
+                    .font(.title)
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(Color.accentColor)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(controller.name)
@@ -138,7 +127,7 @@ struct ControllerCard: View {
 
                 Spacer()
 
-                ConnectionBadge(title: statusText, color: statusColor)
+                StatusBadge(title: statusText, color: statusColor)
             }
 
             Divider()
@@ -185,9 +174,6 @@ struct ControllerCard: View {
                 )
             }
         }
-        .padding(14)
-        .background(Color(NSColor.controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private var batteryIcon: String {
@@ -219,26 +205,6 @@ struct ControllerCard: View {
     }
 }
 
-private struct ConnectionBadge: View {
-    let title: String
-    let color: Color
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-            Text(title)
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color(NSColor.windowBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-    }
-}
-
 private struct MetricTile: View {
     let title: String
     let value: String
@@ -250,8 +216,8 @@ private struct MetricTile: View {
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(color)
-                .frame(width: 22)
+                .foregroundStyle(color)
+                .frame(width: 24)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
@@ -259,6 +225,7 @@ private struct MetricTile: View {
                     .foregroundColor(.secondary)
                 Text(value)
                     .font(.headline)
+                    .monospacedDigit()
                     .lineLimit(1)
                 Text(detail)
                     .font(.caption2)
@@ -275,6 +242,6 @@ private struct MetricTile: View {
 #Preview {
     ControllersView()
         .environmentObject(DaemonBridge.shared)
-        .environmentObject(DaemonBridge.shared.controllerStore)
+        .environmentObject(DaemonBridge.shared.overviewStore)
         .frame(width: 800, height: 600)
 }

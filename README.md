@@ -200,6 +200,7 @@ joycon2-mac-driver/
 │   ├── BLEManager.h/mm
 │   ├── PairingManager.h/mm
 │   ├── JoyConDecoder.h/cpp
+│   ├── TelemetryStream.h/cpp
 │   ├── MouseEmitter.h/mm
 │   └── DriverKitClient.h/mm
 ├── JoyCon2MacApp/
@@ -212,6 +213,7 @@ joycon2-mac-driver/
 │   ├── NFCView.swift
 │   ├── SettingsView.swift
 │   ├── DriverExtensionInstaller.swift
+│   ├── SystemIntegration.swift
 │   └── LiquidGlassSupport.swift
 └── VirtualJoyConDriver/
     ├── VirtualJoyConDriver.iig

@@ -78,7 +78,27 @@ uint32_t ExtractButtonState(const std::vector<uint8_t>& buffer, JoyConSide side)
 // Joystick decoding
 StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, JoyConOrientation orientation);
 
+// Stick tuning. `deadzone` is a fraction of full travel (clamped 0...0.5);
+// `sensitivity` multiplies the built-in gain (clamped 0.25...3, 1 = default).
+void SetStickTuning(float deadzone, float sensitivity);
+float GetStickDeadzone();
+float GetStickSensitivity();
+// Discards the learned stick centres so they are measured again.
+void ResetStickCalibration();
+
 // Motion decoding (IMU)
+//
+// Gyro scale: the Joy-Con 2 IMU (ICM-42670-P) runs at its +/-2000 deg/s
+// range, 16.4 counts per deg/s. The decoder used to follow joycon2cpp's
+// "48000 = 360 deg/s", which read every rotation about 8x too slow; a
+// tilt recording (gravity direction in the accelerometer vs. integrated gyro)
+// confirmed the larger scale on 2026-12-14.
+constexpr float kGyroDegreesPerSecondPerCount = 2000.0f / 32768.0f;
+// True scale divided by the old one (~8.14). Thresholds and gains that were
+// tuned by feel under the old scale are multiplied by this so they behave
+// exactly as before.
+constexpr double kGyroLegacyScaleRatio = (2000.0 / 32768.0) / (360.0 / 48000.0);
+
 MotionData DecodeMotion(const std::vector<uint8_t>& buffer, JoyConSide side);
 
 // Optical mouse sensor

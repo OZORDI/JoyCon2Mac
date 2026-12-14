@@ -7,7 +7,7 @@ import SwiftUI
 // pipes them straight into a DS4 report without any per-side sign flip:
 //
 //   accel X/Y/Z  at 0x30 / 0x32 / 0x34   (scale: 4096 = 1 G)
-//   gyro  X/Y/Z  at 0x36 / 0x38 / 0x3A   (scale: 48000 = 360 °/s)
+//   gyro  X/Y/Z  at 0x36 / 0x38 / 0x3A   (scale: ±2000 °/s, 16.4 counts per °/s)
 //
 // (Source: joycon2cpp/README.md + testapp GenerateDS4Report / GenerateDual-
 // JoyConDS4Report, which memcpys wAccelX..wGyroZ one-to-one. Content was
@@ -43,14 +43,16 @@ enum GyroSource: String, CaseIterable, Identifiable {
 
 struct GyroView: View {
     @EnvironmentObject var controllerStore: ControllerStore
-    @State private var showRawValues = false
+    // Shared with the toolbar's View Options menu (PaneActions in MainWindow).
+    @AppStorage("gyro.showRawValues") private var showRawValues = false
+    @Environment(\.isActivePane) private var isActivePane
     @State private var gyroSource: GyroSource = .fused
     // Defaults to OFF because joycon2cpp's known-good Switch 2 path does
     // not negate any right-side axes. Flip this if the right Joy-Con's
     // gravity vector points opposite the left when both are flat on the
     // desk — that means the IMU is physically mounted 180° like the
     // original v1 Joy-Con.
-    @State private var invertRightAxes: Bool = false
+    @AppStorage("gyro.invertRightAxes") private var invertRightAxes: Bool = false
 
     private var leftController: ControllerState? {
         controllerStore.controllers.first { $0.side == "left" }
@@ -113,112 +115,100 @@ struct GyroView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 24) {
-                header
-
-                Divider()
-
-                if anyController != nil {
-                    orientationSection
-                    Divider()
-                    sourceAndBars
-                    if showRawValues {
-                        Divider()
-                        rawValuesSection
+        Group {
+            if anyController != nil {
+                // Everything here changes with every IMU sample, so while the
+                // pane is hidden the key is held constant and none of it is
+                // redrawn.
+                Memo([isActivePane ? AnyHashable(controllerStore.revision) : AnyHashable(false),
+                      showRawValues, invertRightAxes, gyroSource]) {
+                    DetailPage {
+                        orientationSection
+                        gyroBars
+                        accelBars
+                        if showRawValues {
+                            rawValuesSection
+                        }
                     }
-                } else {
-                    emptyState
                 }
-
-                Spacer()
+                .equatable()
+            } else {
+                EmptyState("No Controller Connected",
+                           systemImage: "gyroscope",
+                           message: "Connect a Joy-Con 2 to see live motion data.")
             }
-            .padding()
-        }
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 16) {
-            Text("Motion Sensors")
-                .font(.title)
-                .fontWeight(.bold)
-            Spacer()
-            Toggle("Invert Right Axes", isOn: $invertRightAxes)
-                .help("Flip the right Joy-Con's Y and Z axes. Only enable if the right side tilts opposite the left when both are held the same way.")
-            Toggle("Show Raw Values", isOn: $showRawValues)
         }
     }
 
     private var orientationSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("3D Orientation")
-                    .font(.headline)
-                Spacer()
-                Picker("Source", selection: $gyroSource) {
-                    ForEach(GyroSource.allCases) { src in
-                        Text(src.rawValue).tag(src)
-                    }
+        Card("3D Orientation") {
+            Picker("Source", selection: $gyroSource) {
+                ForEach(GyroSource.allCases) { src in
+                    Text(src.rawValue).tag(src)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 220)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 220)
+        } content: {
+            JoyConOrientationView(sample: fusedSample)
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(NSColor.controlBackgroundColor))
-                    .frame(height: 300)
+            Text("Source: \(gyroSource.rawValue) · pitch and roll are gravity-locked, yaw drifts (no magnetometer)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
 
-                JoyConOrientationView(sample: fusedSample,
-                                      sourceLabel: gyroSource.rawValue)
-                    .frame(height: 280)
+    // Gyro axis labels in the grip-frame display convention:
+    //   X → pitch rate (upright/forward tilt)
+    //   Y → roll rate  (side-to-side tilt)
+    //   Z → yaw rate   (spin on table)
+    private var gyroBars: some View {
+        Card("Gyroscope") {
+            unitLabel("°/s")
+        } content: {
+            HStack(spacing: 24) {
+                MotionBar(label: "Pitch (X)",
+                          value: fusedSample?.gyro.x ?? 0,
+                          range: -720...720, color: .red)
+                MotionBar(label: "Roll (Y)",
+                          value: fusedSample?.gyro.y ?? 0,
+                          range: -720...720, color: .green)
+                MotionBar(label: "Yaw (Z)",
+                          value: fusedSample?.gyro.z ?? 0,
+                          range: -720...720, color: .blue)
             }
         }
     }
 
-    private var sourceAndBars: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            // Gyro axis labels in the grip-frame display convention:
-            //   X → pitch rate (upright/forward tilt)
-            //   Y → roll rate  (side-to-side tilt)
-            //   Z → yaw rate   (spin on table)
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Gyroscope (°/s) — \(gyroSource.rawValue)")
-                    .font(.headline)
-                HStack(spacing: 28) {
-                    MotionBar(label: "Pitch (X)",
-                              value: fusedSample?.gyro.x ?? 0,
-                              range: -720...720, color: .red)
-                    MotionBar(label: "Roll (Y)",
-                              value: fusedSample?.gyro.y ?? 0,
-                              range: -720...720, color: .green)
-                    MotionBar(label: "Yaw (Z)",
-                              value: fusedSample?.gyro.z ?? 0,
-                              range: -720...720, color: .blue)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Accelerometer (G) — \(gyroSource.rawValue)")
-                    .font(.headline)
-                HStack(spacing: 28) {
-                    MotionBar(label: "X", value: fusedSample?.accel.x ?? 0,
-                              range: -2...2, color: .red)
-                    MotionBar(label: "Y", value: fusedSample?.accel.y ?? 0,
-                              range: -2...2, color: .green)
-                    MotionBar(label: "Z", value: fusedSample?.accel.z ?? 0,
-                              range: -2...2, color: .blue)
-                }
+    private var accelBars: some View {
+        Card("Accelerometer") {
+            unitLabel("G")
+        } content: {
+            HStack(spacing: 24) {
+                MotionBar(label: "X", value: fusedSample?.accel.x ?? 0,
+                          range: -2...2, color: .red)
+                MotionBar(label: "Y", value: fusedSample?.accel.y ?? 0,
+                          range: -2...2, color: .green)
+                MotionBar(label: "Z", value: fusedSample?.accel.z ?? 0,
+                          range: -2...2, color: .blue)
             }
         }
+    }
+
+    private func unitLabel(_ unit: String) -> some View {
+        Text("\(unit) · \(gyroSource.rawValue)")
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 
     private var rawValuesSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        Card("Raw Values") {
             Text(invertRightAxes
-                 ? "Raw values (right-side Y,Z shown both raw and after the invertRightAxes flip)"
-                 : "Raw values (right-side passed through as joycon2cpp does — no flip)")
-                .font(.headline)
+                 ? "Right-side Y,Z shown both raw and after the invertRightAxes flip."
+                 : "Right side passed through as joycon2cpp does — no flip.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             rawRow(label: "Left", c: leftController)
             rawRow(label: invertRightAxes ? "Right (raw)" : "Right",
@@ -232,7 +222,7 @@ struct GyroView: View {
     @ViewBuilder
     private func rawRow(label: String, c: ControllerState?, canonicalize: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.subheadline).foregroundColor(.secondary)
+            Text(label).font(.subheadline).foregroundStyle(.secondary)
             if let c {
                 let ax = c.accelX
                 let ay = canonicalize ? -c.accelY : c.accelY
@@ -245,23 +235,12 @@ struct GyroView: View {
                 Text(String(format: "gyro   X=%+7.2f°/s  Y=%+7.2f°/s  Z=%+7.2f°/s", gx, gy, gz))
                     .font(.system(.caption, design: .monospaced))
             } else {
-                Text("not connected").font(.caption).foregroundColor(.secondary)
+                Text("not connected").font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(8)
-        .background(Color(NSColor.controlBackgroundColor))
-        .cornerRadius(8)
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "gyroscope")
-                .font(.system(size: 64))
-                .foregroundColor(.secondary)
-            Text("No Controller Connected")
-                .font(.title2)
-        }
-        .frame(height: 400)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .well()
     }
 }
 
@@ -287,23 +266,27 @@ struct MotionBar: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            Text(label).font(.caption).foregroundColor(.secondary)
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(Color.secondary.opacity(0.2))
-                    .frame(width: 180, height: 20)
-                Rectangle()
-                    .fill(Color.secondary.opacity(0.5))
-                    .frame(width: 1, height: 20)
-                    .offset(x: 90)
-                Circle()
-                    .fill(color)
-                    .frame(width: 16, height: 16)
-                    .offset(x: normalizedValue * 180 - 8)
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            GeometryReader { proxy in
+                let knob: CGFloat = 14
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.08))
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.25))
+                        .frame(width: 1)
+                        .offset(x: proxy.size.width / 2)
+                    Circle()
+                        .fill(color)
+                        .frame(width: knob, height: knob)
+                        .offset(x: 3 + normalizedValue * (proxy.size.width - knob - 6))
+                }
             }
+            .frame(height: 20)
             Text(String(format: "%.1f", value))
                 .font(.caption).monospacedDigit()
         }
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -408,89 +391,104 @@ private final class OrientationFilter: ObservableObject {
 // NSWindowTransformAnimation crash.
 struct JoyConOrientationView: View {
     let sample: IMUSample?
-    let sourceLabel: String
 
     @StateObject private var filter = OrientationFilter()
 
     var body: some View {
-        VStack(spacing: 8) {
-            ZStack {
-                // Joy-Con silhouette. Rectangle with a circular rail-top —
-                // enough shape that tilt/roll is unambiguous.
-                JoyConShape()
-                    .fill(
-                        LinearGradient(
-                            colors: [.blue, Color.blue.opacity(0.55)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
+        // The model is content. The readouts and Recenter float above it, so
+        // they are the one place in this pane that earns Liquid Glass: the
+        // rotating model passes underneath and shows through.
+        ZStack(alignment: .bottom) {
+            // Joy-Con silhouette. Rectangle with a circular rail-top —
+            // enough shape that tilt/roll is unambiguous.
+            JoyConShape()
+                .fill(
+                    LinearGradient(
+                        colors: [.blue, Color.blue.opacity(0.55)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
-                    .overlay(
-                        // Top-of-controller arrow so you can tell
-                        // pitch-up from pitch-down at a glance.
-                        VStack {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 22, weight: .bold))
-                                .foregroundColor(.white.opacity(0.85))
-                                .padding(.top, 10)
-                            Spacer()
-                        }
-                    )
-                    .frame(width: 110, height: 220)
-                    .shadow(radius: 10)
-                    // Rotation order: yaw (Z) around world-up, pitch (X)
-                    // around world-east, roll (Y) around world-north. For
-                    // a SwiftUI-space cube that faces the camera (+Z out
-                    // of the screen), this maps naturally to the Joy-Con
-                    // canonical frame.
-                    .rotation3DEffect(.degrees(filter.yaw),
-                                      axis: (x: 0, y: 0, z: 1))
-                    .rotation3DEffect(.degrees(filter.pitch),
-                                      axis: (x: 1, y: 0, z: 0))
-                    .rotation3DEffect(.degrees(-filter.roll),
-                                      axis: (x: 0, y: 1, z: 0))
-                    // Disable implicit animations — values update at ~60 Hz
-                    // and SwiftUI's default transaction would try to
-                    // animate between every pair. The lingering animation
-                    // objects were the cause of the earlier
-                    // _NSWindowTransformAnimation crash.
-                    .animation(nil, value: filter.pitch)
-                    .animation(nil, value: filter.roll)
-                    .animation(nil, value: filter.yaw)
-            }
-            .frame(height: 240)
+                )
+                .overlay(
+                    // Top-of-controller arrow so you can tell
+                    // pitch-up from pitch-down at a glance.
+                    VStack {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.top, 10)
+                        Spacer()
+                    }
+                )
+                .frame(width: 110, height: 220)
+                .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
+                // Rotation order: yaw (Z) around world-up, pitch (X)
+                // around world-east, roll (Y) around world-north. For
+                // a SwiftUI-space cube that faces the camera (+Z out
+                // of the screen), this maps naturally to the Joy-Con
+                // canonical frame.
+                .rotation3DEffect(.degrees(filter.yaw),
+                                  axis: (x: 0, y: 0, z: 1))
+                .rotation3DEffect(.degrees(filter.pitch),
+                                  axis: (x: 1, y: 0, z: 0))
+                .rotation3DEffect(.degrees(-filter.roll),
+                                  axis: (x: 0, y: 1, z: 0))
+                // Disable implicit animations — values update at ~60 Hz
+                // and SwiftUI's default transaction would try to
+                // animate between every pair. The lingering animation
+                // objects were the cause of the earlier
+                // _NSWindowTransformAnimation crash.
+                .animation(nil, value: filter.pitch)
+                .animation(nil, value: filter.roll)
+                .animation(nil, value: filter.yaw)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            HStack(spacing: 16) {
-                anglePill(label: "Pitch", value: filter.pitch, color: .red)
-                anglePill(label: "Roll",  value: filter.roll,  color: .green)
-                anglePill(label: "Yaw",   value: filter.yaw,   color: .blue)
-                Spacer()
-                Button {
-                    filter.reset()
-                } label: {
-                    Label("Recenter", systemImage: "scope")
+            GlassGroup(spacing: 12) {
+                HStack(spacing: 12) {
+                    HStack(spacing: 14) {
+                        angleReadout(label: "Pitch", value: filter.pitch, color: .red)
+                        angleReadout(label: "Roll", value: filter.roll, color: .green)
+                        angleReadout(label: "Yaw", value: filter.yaw, color: .blue)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .floatingGlass()
+
+                    Spacer()
+
+                    Button {
+                        filter.reset()
+                    } label: {
+                        Label("Recenter", systemImage: "scope")
+                    }
+                    .glassButton()
+                    .controlSize(.large)
+                    .help("Reset the orientation to the current pose")
                 }
-                .controlSize(.small)
             }
-            Text("Source: \(sourceLabel) · pitch and roll are gravity-locked, yaw drifts (no magnetometer)")
-                .font(.caption2)
-                .foregroundColor(.secondary)
+            .padding(12)
         }
+        .frame(height: 320)
+        .well()
+        .clipShape(RoundedRectangle(cornerRadius: Layout.wellRadius, style: .continuous))
         .onChange(of: sample) { newSample in
             guard let s = newSample else { return }
             filter.update(sample: s)
         }
     }
 
-    private func anglePill(label: String, value: Double, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Text(label).font(.caption).foregroundColor(.secondary)
+    private func angleReadout(label: String, value: Double, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .foregroundStyle(.secondary)
             Text(String(format: "%+.0f°", value))
-                .font(.caption).monospacedDigit().foregroundColor(color)
+                .monospacedDigit()
+                .frame(minWidth: 38, alignment: .trailing)
         }
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(color.opacity(0.15))
-        .clipShape(Capsule())
+        .font(.callout)
     }
 }
 

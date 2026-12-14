@@ -82,6 +82,64 @@ void TestTruncatedReportIsInvalid() {
     Expect(battery.percentage < 0.0f, "truncated report has no percentage");
 }
 
+std::vector<uint8_t> LeftStickReport(int rawX, int rawY) {
+    std::vector<uint8_t> report(0x40, 0);
+    report[10] = static_cast<uint8_t>(rawX & 0xFF);
+    report[11] = static_cast<uint8_t>(((rawX >> 8) & 0x0F) | ((rawY & 0x0F) << 4));
+    report[12] = static_cast<uint8_t>((rawY >> 4) & 0xFF);
+    return report;
+}
+
+StickData DecodeLeft(int rawX, int rawY) {
+    return DecodeJoystick(LeftStickReport(rawX, rawY), JoyConSide::Left, JoyConOrientation::Upright);
+}
+
+void CenterLeftStick() {
+    for (int i = 0; i < 40; ++i) {
+        DecodeLeft(2048, 2048);
+    }
+}
+
+void TestStickTuningAndRecalibration() {
+    SetStickTuning(0.08f, 1.0f);
+    CenterLeftStick();
+
+    // 205 raw counts is ~0.10 of travel: outside an 8% deadzone, inside 15%.
+    const StickData base = DecodeLeft(2048 + 205, 2048);
+    Expect(base.x > 0, "deflection beyond the default deadzone is reported");
+
+    SetStickTuning(0.15f, 1.0f);
+    Expect(DecodeLeft(2048 + 205, 2048).x == 0, "a wider deadzone swallows the same deflection");
+
+    SetStickTuning(0.08f, 2.0f);
+    const StickData boosted = DecodeLeft(2048 + 205, 2048);
+    ExpectNear(static_cast<float>(boosted.x), 2.0f * static_cast<float>(base.x), 4.0f,
+               "sensitivity scales stick output");
+
+    SetStickTuning(0.9f, 100.0f);
+    ExpectNear(GetStickDeadzone(), 0.5f, 0.0001f, "deadzone is clamped");
+    ExpectNear(GetStickSensitivity(), 3.0f, 0.0001f, "sensitivity is clamped");
+
+    SetStickTuning(0.08f, 1.0f);
+    ResetStickCalibration();
+    Expect(DecodeLeft(2048 + 600, 2048).x == 0, "no output until the stick is recentred");
+    CenterLeftStick();
+    Expect(DecodeLeft(2048 + 600, 2048).x > 0, "output resumes after recentring");
+}
+
+void TestGyroScale() {
+    // 16384 counts is half of the +/-2000 deg/s range.
+    std::vector<uint8_t> report(0x40, 0);
+    report[0x36] = 0x00; report[0x37] = 0x40;   // +16384
+    report[0x38] = 0x00; report[0x39] = 0xC0;   // -16384
+    report[0x31] = 0x10;                        // accel X = 4096 = 1 G
+    const MotionData motion = DecodeMotion(report, JoyConSide::Right);
+    ExpectNear(motion.gyroX, 1000.0f, 0.01f, "gyro X uses the +/-2000 deg/s scale");
+    ExpectNear(motion.gyroY, -1000.0f, 0.01f, "gyro Y sign and scale");
+    ExpectNear(motion.accelX, 1.0f, 1e-6f, "accel 4096 counts = 1 G");
+    Expect(std::fabs(kGyroLegacyScaleRatio - 8.138) < 0.001, "legacy ratio is ~8.14");
+}
+
 } // namespace
 
 int main() {
@@ -89,6 +147,8 @@ int main() {
     TestUnavailableCurrentAndPositiveTemperature();
     TestBatteryPercentageAnchors();
     TestTruncatedReportIsInvalid();
+    TestStickTuningAndRecalibration();
+    TestGyroScale();
 
     if (failures != 0) {
         std::cerr << failures << " decoder test(s) failed\n";

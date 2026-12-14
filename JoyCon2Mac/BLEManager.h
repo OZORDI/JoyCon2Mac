@@ -27,6 +27,9 @@ using JoyConNFCCallback = std::function<void(uint8_t, uint8_t, const std::vector
 - (void)startScanning;
 - (void)stopScanning;
 - (void)disconnect;
+// When off, a controller that disconnects is not reconnected until the next
+// explicit scan. Recoveries started by the internal watchdog always reconnect.
+- (void)setAutoReconnectEnabled:(BOOL)enabled;
 
 // Command sending
 - (void)sendCommand:(NSData *)commandData;

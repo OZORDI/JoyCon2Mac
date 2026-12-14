@@ -12,10 +12,22 @@ struct JoyCon2MacApp: App {
             MainWindow()
                 .environmentObject(daemonBridge)
                 .environmentObject(daemonBridge.controllerStore)
-                .frame(minWidth: 800, minHeight: 600)
+                .environmentObject(daemonBridge.overviewStore)
         }
+        .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            SidebarCommands()
+            // Every toolbar action is also reachable from the menu bar.
+            CommandMenu("Daemon") {
+                Button(daemonBridge.isDaemonRunning ? "Stop Daemon" : "Start Daemon") {
+                    daemonBridge.isDaemonRunning ? daemonBridge.stopDaemon() : daemonBridge.startDaemon()
+                }
+                Button("Restart Daemon") {
+                    daemonBridge.restartDaemon()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+            }
         }
         
         // Settings window
@@ -45,6 +57,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         daemonBridge = DaemonBridge.shared
         activateBundledDriver()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        daemonBridge?.stopDaemonBeforeExit()
     }
 
     private func activateBundledDriver() {

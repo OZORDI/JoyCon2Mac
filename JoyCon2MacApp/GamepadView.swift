@@ -9,6 +9,7 @@ struct GamepadView: View {
     @AppStorage("railBinding.rightSR") private var rightSRBinding = RailBindingTarget.none.rawValue
     @State private var captureSource: RailButtonSource?
     @State private var captureNeedsRelease = false
+    @Environment(\.isActivePane) private var isActivePane
 
     private var leftController: ControllerState? {
         controllerStore.controllers.first { $0.side == "left" }
@@ -30,21 +31,72 @@ struct GamepadView: View {
         rightController?.rightButtons ?? primaryController?.rightButtons ?? 0
     }
 
+    private var leftStick: (x: Int16, y: Int16) {
+        (leftController?.leftStickX ?? primaryController?.leftStickX ?? 0,
+         leftController?.leftStickY ?? primaryController?.leftStickY ?? 0)
+    }
+
+    private var rightStick: (x: Int16, y: Int16) {
+        // Show what the game receives (physical stick + gyro aiming), falling
+        // back to the physical stick when no gamepad report is being sent.
+        let source = rightController ?? primaryController
+        return (source?.outputRightStickX ?? source?.rightStickX ?? 0,
+                source?.outputRightStickY ?? source?.rightStickY ?? 0)
+    }
+
+    private var triggerL: UInt8 {
+        leftController?.triggerL ?? primaryController?.triggerL ?? 0
+    }
+
+    private var triggerR: UInt8 {
+        rightController?.triggerR ?? primaryController?.triggerR ?? 0
+    }
+
     var body: some View {
         Group {
             if primaryController == nil {
                 emptyState
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        controllerSurface
-                        findControls
-                        shoulderSection
-                        railButtons
-                        systemButtons
+                // While the pane is hidden the key is constant, so nothing
+                // below is redrawn however busy the controller is.
+                Memo([isActivePane ? AnyHashable(controllerStore.revision) : AnyHashable(false),
+                      daemonBridge.findingLeftJoyCon, daemonBridge.findingRightJoyCon,
+                      leftSLBinding, leftSRBinding, rightSLBinding, rightSRBinding,
+                      captureSource?.rawValue ?? ""]) {
+                    // body runs on every controller sample. Each section is
+                    // keyed on exactly what it draws, so an idle controller (or a
+                    // press that only affects one section) redraws next to nothing.
+                    DetailPage {
+                        Memo([leftButtons, rightButtons, leftStick.x, leftStick.y, rightStick.x, rightStick.y]) {
+                            controllerSurface
+                        }
+                        .equatable()
+
+                        Memo([leftButtons & 0x00C0, rightButtons & 0x00C000, triggerL, triggerR]) {
+                            shoulderSection
+                        }
+                        .equatable()
+
+                        Memo([leftController != nil, rightController != nil,
+                              daemonBridge.findingLeftJoyCon, daemonBridge.findingRightJoyCon]) {
+                            findControls
+                        }
+                        .equatable()
+
+                        Memo([leftButtons & 0x0030, rightButtons & 0x003000,
+                              leftSLBinding, leftSRBinding, rightSLBinding, rightSRBinding,
+                              captureSource?.rawValue ?? ""]) {
+                            railButtons
+                        }
+                        .equatable()
+
+                        Memo([leftButtons & 0x2900, rightButtons & 0x000016]) {
+                            systemButtons
+                        }
+                        .equatable()
                     }
-                    .padding(20)
                 }
+                .equatable()
             }
         }
         .transaction { transaction in
@@ -63,104 +115,76 @@ struct GamepadView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "gamecontroller")
-                .font(.system(size: 48, weight: .medium))
-                .foregroundColor(.secondary)
-            Text("No Controller Connected")
-                .font(.title3)
-                .fontWeight(.semibold)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        EmptyState("No Controller Connected",
+                   systemImage: "gamecontroller",
+                   message: "Connect a Joy-Con 2 to see the combined gamepad report.")
     }
 
     private var controllerSurface: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Combined Output")
-                    .font(.headline)
-                Spacer()
-                Text(connectionSummary)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-
-            ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
-
-                HStack(alignment: .center, spacing: 42) {
-                    VStack(spacing: 18) {
-                        dpad
-                        StickIndicator(
-                            title: "Left Stick",
-                            x: leftController?.leftStickX ?? primaryController?.leftStickX ?? 0,
-                            y: leftController?.leftStickY ?? primaryController?.leftStickY ?? 0,
-                            color: .blue
-                        )
-                    }
-
-                    Spacer()
-
-                    VStack(spacing: 18) {
-                        faceButtons
-                        StickIndicator(
-                            title: "Right Stick",
-                            x: rightController?.rightStickX ?? primaryController?.rightStickX ?? 0,
-                            y: rightController?.rightStickY ?? primaryController?.rightStickY ?? 0,
-                            color: .green
-                        )
-                    }
+        Card("Combined Output") {
+            PacketSummary()
+        } content: {
+            HStack(alignment: .center, spacing: 42) {
+                VStack(spacing: 18) {
+                    dpad
+                    StickIndicator(
+                        title: "Left Stick",
+                        x: leftStick.x,
+                        y: leftStick.y,
+                        color: .blue
+                    )
                 }
-                .padding(28)
+
+                Spacer(minLength: 42)
+                    .frame(maxWidth: 200)
+
+                VStack(spacing: 18) {
+                    faceButtons
+                    StickIndicator(
+                        title: "Right Stick",
+                        x: rightStick.x,
+                        y: rightStick.y,
+                        color: .green
+                    )
+                }
             }
-            .frame(minHeight: 330)
-            .compatGlassPanel(cornerRadius: 8)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+            .frame(maxWidth: .infinity)
+            .well()
         }
     }
 
+    // Content-layer controls: standard bordered buttons on a card. Glass is
+    // kept for the toolbar and for controls that float over content.
     private var findControls: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Label(findStatusText, systemImage: "dot.radiowaves.left.and.right")
-                .font(.headline)
-                .foregroundColor(.primary)
+        Card(findStatusText, systemImage: "dot.radiowaves.left.and.right") {
+            HStack(spacing: 8) {
+                Button("Left") {
+                    daemonBridge.setFindJoyCon(left: true, right: false)
+                }
+                .disabled(leftController == nil)
 
-            Spacer()
+                Button("Right") {
+                    daemonBridge.setFindJoyCon(left: false, right: true)
+                }
+                .disabled(rightController == nil)
 
-            Button {
-                daemonBridge.setFindJoyCon(left: true, right: false)
-            } label: {
-                Label("Find Left", systemImage: "speaker.wave.2.fill")
+                Button("Both") {
+                    daemonBridge.setFindJoyCon(left: true, right: true)
+                }
+                .disabled(leftController == nil && rightController == nil)
+
+                Button("Stop", role: .cancel) {
+                    daemonBridge.setFindJoyCon(left: false, right: false)
+                }
+                .disabled(!daemonBridge.findingLeftJoyCon && !daemonBridge.findingRightJoyCon)
             }
-            .compatGlassButton()
-            .disabled(leftController == nil)
-
-            Button {
-                daemonBridge.setFindJoyCon(left: false, right: true)
-            } label: {
-                Label("Find Right", systemImage: "speaker.wave.2.fill")
-            }
-            .compatGlassButton()
-            .disabled(rightController == nil)
-
-            Button {
-                daemonBridge.setFindJoyCon(left: true, right: true)
-            } label: {
-                Label("Find Both", systemImage: "speaker.wave.3.fill")
-            }
-            .compatGlassButton()
-            .disabled(leftController == nil && rightController == nil)
-
-            Button {
-                daemonBridge.setFindJoyCon(left: false, right: false)
-            } label: {
-                Label("Stop", systemImage: "stop.fill")
-            }
-            .compatGlassButton()
-            .disabled(!daemonBridge.findingLeftJoyCon && !daemonBridge.findingRightJoyCon)
+        } content: {
+            Text("Plays a sound on the selected Joy-Con so you can locate it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
-        .padding(14)
-        .compatGlassPanel(cornerRadius: 10)
     }
 
     private var dpad: some View {
@@ -195,7 +219,7 @@ struct GamepadView: View {
                 primaryPressed: leftButtons & 0x0040 != 0,
                 secondaryLabel: "ZL",
                 secondaryPressed: leftButtons & 0x0080 != 0,
-                triggerValue: leftController?.triggerL ?? primaryController?.triggerL ?? 0
+                triggerValue: triggerL
             )
 
             ShoulderGroup(
@@ -204,24 +228,19 @@ struct GamepadView: View {
                 primaryPressed: rightButtons & 0x004000 != 0,
                 secondaryLabel: "ZR",
                 secondaryPressed: rightButtons & 0x008000 != 0,
-                triggerValue: rightController?.triggerR ?? primaryController?.triggerR ?? 0
+                triggerValue: triggerR
             )
         }
     }
 
     private var railButtons: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Side Rail Buttons")
-                    .font(.headline)
-                Spacer()
-                if let captureSource {
-                    Text("Press target for \(captureSource.title)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+        Card("Side Rail Buttons") {
+            if let captureSource {
+                StatusBadge(title: "Press a button to bind \(captureSource.title)",
+                            color: .orange,
+                            systemImage: "record.circle")
             }
-
+        } content: {
             HStack(spacing: 12) {
                 ButtonIndicator(isPressed: leftButtons & 0x0020 != 0, label: "SL L", color: .purple)
                 ButtonIndicator(isPressed: leftButtons & 0x0010 != 0, label: "SR L", color: .purple)
@@ -229,14 +248,14 @@ struct GamepadView: View {
                 ButtonIndicator(isPressed: rightButtons & 0x001000 != 0, label: "SR R", color: .blue)
             }
 
-            VStack(spacing: 8) {
+            VStack(spacing: 0) {
                 ForEach(RailButtonSource.allCases) { source in
+                    Divider()
                     railBindingRow(source)
+                        .padding(.vertical, 8)
                 }
             }
         }
-        .padding(14)
-        .compatGlassPanel(cornerRadius: 8)
     }
 
     private func railBindingRow(_ source: RailButtonSource) -> some View {
@@ -263,24 +282,18 @@ struct GamepadView: View {
                 Label(captureSource == source ? "Listening" : "Bind",
                       systemImage: captureSource == source ? "record.circle" : "arrow.triangle.2.circlepath")
             }
-            .compatGlassButton()
 
             Button {
                 setBinding(.none, for: source)
             } label: {
                 Label("Clear", systemImage: "xmark")
             }
-            .compatGlassButton()
             .disabled(target == .none)
         }
-        .padding(.vertical, 2)
     }
 
     private var systemButtons: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("System Buttons")
-                .font(.headline)
-
+        Card("System Buttons") {
             HStack(spacing: 12) {
                 ButtonIndicator(isPressed: leftButtons & 0x0100 != 0, label: "−", color: .gray)
                 ButtonIndicator(isPressed: rightButtons & 0x000002 != 0, label: "+", color: .gray)
@@ -290,14 +303,6 @@ struct GamepadView: View {
                 ButtonIndicator(isPressed: rightButtons & 0x000004 != 0, label: "R3", color: .gray)
             }
         }
-        .padding(14)
-        .compatGlassPanel(cornerRadius: 8)
-    }
-
-    private var connectionSummary: String {
-        let left = leftController.map { "L \($0.packetCount)" } ?? "L missing"
-        let right = rightController.map { "R \($0.packetCount)" } ?? "R missing"
-        return "\(left) · \(right)"
     }
 
     private var findStatusText: String {
@@ -305,7 +310,7 @@ struct GamepadView: View {
         case (true, true): return "Finding both Joy-Cons"
         case (true, false): return "Finding left Joy-Con"
         case (false, true): return "Finding right Joy-Con"
-        case (false, false): return "Find Joy-Cons"
+        case (false, false): return "Find Joy-Con"
         }
     }
 
@@ -363,6 +368,21 @@ struct GamepadView: View {
         setBinding(target, for: source)
         captureSource = nil
         captureNeedsRelease = false
+    }
+}
+
+/// Per-side packet totals. They change with every packet, so this reads the
+/// low-rate store instead of dragging the whole surface card along at 30 Hz.
+private struct PacketSummary: View {
+    @EnvironmentObject private var overview: ControllerOverviewStore
+
+    var body: some View {
+        let left = overview.controllers.first { $0.side == "left" }
+        let right = overview.controllers.first { $0.side == "right" }
+        Text("\(left.map { "L \($0.packetCount)" } ?? "L missing") · \(right.map { "R \($0.packetCount)" } ?? "R missing")")
+            .font(.caption)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
     }
 }
 
@@ -488,10 +508,7 @@ private struct ShoulderGroup: View {
     let triggerValue: UInt8
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.headline)
-
+        Card(title) {
             HStack(spacing: 12) {
                 ButtonIndicator(isPressed: primaryPressed, label: primaryLabel, color: .purple)
                 ButtonIndicator(isPressed: secondaryPressed, label: secondaryLabel, color: .purple)
@@ -505,14 +522,12 @@ private struct ShoulderGroup: View {
                     Spacer()
                     Text("\(triggerValue)")
                         .font(.caption)
+                        .monospacedDigit()
                         .foregroundColor(.secondary)
                 }
                 TriggerMeter(value: triggerValue, color: .purple)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .compatGlassPanel(cornerRadius: 8)
     }
 }
 
@@ -527,9 +542,9 @@ private struct TriggerMeter: View {
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(Color.secondary.opacity(0.18))
-                RoundedRectangle(cornerRadius: 3)
+                Capsule()
+                    .fill(Color.primary.opacity(0.08))
+                Capsule()
                     .fill(color)
                     .frame(width: proxy.size.width * normalizedValue)
             }
@@ -548,10 +563,10 @@ private struct StickIndicator: View {
         VStack(spacing: 8) {
             ZStack {
                 Circle()
-                    .fill(color.opacity(0.16))
+                    .fill(color.opacity(0.14))
                     .frame(width: 108, height: 108)
                 Circle()
-                    .stroke(color.opacity(0.35), lineWidth: 1)
+                    .strokeBorder(color.opacity(0.3), lineWidth: 1)
                     .frame(width: 108, height: 108)
                 Circle()
                     .fill(color)
@@ -594,8 +609,7 @@ struct ButtonIndicator: View {
             .lineLimit(1)
             .minimumScaleFactor(0.6)
             .frame(width: 38, height: 38)
-            .background(isPressed ? color : Color.secondary.opacity(0.18))
-            .clipShape(Circle())
+            .background(isPressed ? color : Color.primary.opacity(0.08), in: Circle())
     }
 }
 
@@ -603,5 +617,6 @@ struct ButtonIndicator: View {
     GamepadView()
         .environmentObject(DaemonBridge.shared)
         .environmentObject(DaemonBridge.shared.controllerStore)
+        .environmentObject(DaemonBridge.shared.overviewStore)
         .frame(width: 800, height: 600)
 }

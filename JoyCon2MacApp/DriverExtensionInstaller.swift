@@ -143,23 +143,28 @@ final class DriverExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate
     // matching service exists in IOKit right now, the driver is loaded and
     // usable regardless of what the SystemExtensions request delegate reports.
     private func isDriverAlreadyLive() -> Bool {
-        // IOServiceMatching on "VirtualJoyConDriver" gives us the specific
-        // class, then we cross-check CFBundleIdentifier / IOUserServerName to
-        // guard against unrelated services that happened to share the name.
-        guard let matching = IOServiceMatching("VirtualJoyConDriver") else {
-            return false
-        }
-        var iterator: io_iterator_t = 0
-        let kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
-        guard kr == KERN_SUCCESS, iterator != 0 else {
-            return false
-        }
-        defer { IOObjectRelease(iterator) }
+        // The dext's kernel-side object is an IOUserService *named*
+        // "VirtualJoyConDriver". Its class is not VirtualJoyConDriver, so
+        // IOServiceMatching("VirtualJoyConDriver") never found it and a
+        // healthy, loaded driver was reported as "activation failed". Match
+        // by name first, then fall back to walking every IOUserService, the
+        // same order the daemon uses.
+        let candidates: [CFMutableDictionary?] = [
+            IOServiceNameMatching("VirtualJoyConDriver"),
+            IOServiceMatching("IOUserService")
+        ]
+        for case let matching? in candidates {
+            var iterator: io_iterator_t = 0
+            // IOServiceGetMatchingServices consumes one reference to `matching`.
+            let kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
+            guard kr == KERN_SUCCESS, iterator != 0 else { continue }
+            defer { IOObjectRelease(iterator) }
 
-        while case let service = IOIteratorNext(iterator), service != 0 {
-            defer { IOObjectRelease(service) }
-            if isOurDriverService(service) {
-                return true
+            while case let service = IOIteratorNext(iterator), service != 0 {
+                defer { IOObjectRelease(service) }
+                if isOurDriverService(service) {
+                    return true
+                }
             }
         }
         return false

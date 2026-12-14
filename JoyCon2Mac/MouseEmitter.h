@@ -5,6 +5,7 @@
 #import <dispatch/dispatch.h>
 #import "DriverKitClient.h"
 #include "JoyConDecoder.h"
+#include "GyroStickShaper.h"
 
 // Mouse mode cycle matches joycon2cpp/testapp/src/testapp.cpp exactly:
 //   0 = OFF, 1 = FAST (sens 1.0), 2 = NORMAL (sens 0.6), 3 = SLOW (sens 0.3)
@@ -60,6 +61,9 @@ struct GyroPointerSample {
     double timestamp = 0;
     GyroPointerRate rateHistory[4] = {};
     uint8_t rateHistoryCount = 0;
+    // Unit vector the accelerometer reports at rest, tracked through motion.
+    // Despite the name it points UP, away from the ground: an accelerometer
+    // measures the reaction to gravity, not gravity itself.
     double gravityX = 0;
     double gravityY = 0;
     double gravityZ = 0;
@@ -106,6 +110,10 @@ struct GyroPointerSample {
     double _gyroScrollAccumulator;
     double _gyroRightStickX;
     double _gyroRightStickY;
+    GyroStickShaper _gyroStickShaper;
+    GyroTiltStick _gyroTiltStick;
+    NSString *_gyroCalibrationPath;
+    double _gyroCalibrationSavedAt;
     NSString *_gyroActiveSourceName;
     BOOL _gyroCalibrating;
     BOOL _opticalGestureChordActive;
@@ -124,6 +132,15 @@ struct GyroPointerSample {
 @property (nonatomic, assign) double gyroStickFullDeflectionRate;
 @property (nonatomic, assign) double gyroStickMinimumOutput;
 @property (nonatomic, assign) double gyroStickResponseCurve;
+// 0 = tilt (stick follows how far the Joy-Con is tilted since aiming began),
+// 1 = turn speed (stick follows how fast it is turning).
+@property (nonatomic, assign) NSInteger gyroStickStyle;
+// Tilt mode: degrees of tilt for a full stick.
+@property (nonatomic, assign) double gyroStickFullTiltAngle;
+
+// Reads saved gyro offsets (so a reconnect needs no calibration) and saves
+// new ones to the same file from then on.
+- (void)loadGyroCalibrationFromPath:(NSString *)path;
 @property (nonatomic, copy) NSString *gyroActivationBinding1;
 @property (nonatomic, copy) NSString *gyroActivationBinding2;
 @property (nonatomic, copy) NSString *gyroActivationBinding3;
@@ -135,6 +152,18 @@ struct GyroPointerSample {
 @property (nonatomic, readonly, copy) NSString *gyroActiveSourceName;
 @property (nonatomic, readonly, assign, getter=isGyroCalibrating) BOOL gyroCalibrating;
 @property (nonatomic, readonly, assign, getter=isGyroOutputActive) BOOL gyroOutputActive;
+
+// Snapshot of the gyro pipeline for the opt-in input trace (--debug-input).
+typedef struct {
+    BOOL aimingEnabled;
+    BOOL outputActive;
+    BOOL calibrating;
+    uint64_t pressedBindings;   // activation bindings currently counted as held
+    double gyroStickX;          // gyro contribution to the right stick, -1...1
+    double gyroStickY;
+} GyroDebugState;
+
+- (GyroDebugState)gyroDebugState;
 
 - (instancetype)initWithDriverClient:(DriverKitClient *)client;
 
@@ -161,12 +190,17 @@ struct GyroPointerSample {
 - (void)processGyroMotion:(MotionData)motion
                      side:(JoyConSide)side
               buttonState:(uint32_t)buttonState
-             stickReading:(StickData)stickReading;
+             stickReading:(StickData)stickReading
+             deviceMillis:(uint32_t)deviceMillis;   // bytes 0-3 of the input report
 
 - (StickData)composeGyroRightStickWithPhysical:(StickData)physicalStick;
 
 - (void)requestGyroCalibration;
 - (void)resetGyroAiming;
+// Clears held/toggled activation and any in-flight gyro output, but leaves
+// gyro aiming switched on. Used when a controller drops, so it comes back
+// working instead of silently stopped.
+- (void)clearGyroActivationState;
 
 // True when mouse mode is enabled and this side is the current on-surface
 // mouse owner. The gamepad path uses this to remove that Joy-Con from the
