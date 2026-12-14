@@ -144,14 +144,25 @@ StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, Jo
         y = isLeft ? tx : -tx;
     }
 
+    // Round deadzone, rescaled so output starts from zero at its edge, then
+    // sensitivity as a response curve. Previously the deadzone was square and
+    // not rescaled (output jumped from 0 to ~14% at its edge) and sensitivity
+    // was a plain multiplier, so below 1.0x the stick could never reach full
+    // tilt. The deadzone keeps its old units (fraction of the raw half-range,
+    // where full physical travel is 1 / kStickBaseGain), so saved settings
+    // keep the same size.
     const float deadzone = g_stickDeadzone.load();
-    if (std::abs(x) < deadzone && std::abs(y) < deadzone) {
+    const float fullTravel = 1.0f / kStickBaseGain;
+    const float radius = std::hypot(x, y);
+    if (radius <= deadzone || deadzone >= fullTravel) {
         return { 0, 0, 0, 0 };
     }
-
-    const float gain = kStickBaseGain * g_stickSensitivity.load();
-    x = std::clamp(x * gain, -1.0f, 1.0f);
-    y = std::clamp(y * gain, -1.0f, 1.0f);
+    const float scaled = std::clamp((radius - deadzone) / (fullTravel - deadzone), 0.0f, 1.0f);
+    // > 1 responds more to small movements, < 1 gives finer control near the
+    // centre; full tilt is full output either way.
+    const float shaped = std::pow(scaled, 1.0f / g_stickSensitivity.load());
+    x = std::clamp(x / radius * shaped, -1.0f, 1.0f);
+    y = std::clamp(y / radius * shaped, -1.0f, 1.0f);
 
     int16_t outX = static_cast<int16_t>(x * 32767);
     int16_t outY = static_cast<int16_t>(-y * 32767);

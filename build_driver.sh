@@ -8,6 +8,9 @@ echo "╚═══════════════════════�
 echo ""
 
 BUILD_DIR="build/xcode"
+# Marketing version from the release tag. CFBundleVersion stays the DriverKit
+# date stamp below, which has to follow kext version rules.
+source "$(cd "$(dirname "$0")" && pwd)/version.sh"
 GENERATED_DIR="build/generated"
 DRIVERKIT_SDK="$(xcrun --sdk driverkit --show-sdk-path)"
 
@@ -133,7 +136,7 @@ cat > "$DEXT_CONTENTS/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>DEXT</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${BUILD_STAMP}</string>
     <!--

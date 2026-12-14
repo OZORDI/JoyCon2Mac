@@ -33,7 +33,7 @@ struct SettingsView: View {
                         daemonBridge.setAutoReconnect(enabled)
                     }
                 ))
-                .help("Reconnect controllers that drop, and restart the daemon if it stops or hangs")
+                .help("Reconnect controllers that drop, and restart the daemon if it stops or hangs. When off, use Restart Scan on the Controllers page to bring back a dropped Joy-Con.")
 
                 Toggle("Show Notifications", isOn: Binding(
                     get: { showNotifications },
@@ -90,7 +90,9 @@ struct SettingsView: View {
                     set: { enabled in
                         sdlOnlyMode = enabled
                         daemonBridge.setSDLOnlyMode(enabled)
-                        daemonBridge.restartDaemon()
+                        // Takes effect on the next start; don't start a
+                        // daemon the user switched off.
+                        if daemonBridge.isDaemonRunning { daemonBridge.restartDaemon() }
                     }
                 ))
                 .help("Expose only the DualSense-compatible HID device for SDL/cloud clients")
@@ -156,7 +158,7 @@ struct SettingsView: View {
                     }
                 } label: {
                     Text("Stick Sensitivity")
-                    Text("Adjust analog stick response curve")
+                    Text("Higher responds more to small movements; full tilt always reaches the edge")
                 }
                 
                 LabeledContent {
@@ -200,8 +202,20 @@ struct SettingsView: View {
             }
             
             Section("About") {
-                LabeledContent("Version", value: "1.0.0")
-                LabeledContent("Build", value: "2026.05.05")
+                LabeledContent("Version") {
+                    if let url = AppVersion.current.releaseURL {
+                        Link(AppVersion.current.displayVersion, destination: url)
+                    } else {
+                        Text(AppVersion.current.displayVersion)
+                    }
+                }
+                LabeledContent("Build") {
+                    if let url = AppVersion.current.commitURL {
+                        Link(AppVersion.current.displayBuild, destination: url)
+                    } else {
+                        Text(AppVersion.current.displayBuild)
+                    }
+                }
                 
                 Link("GitHub Repository", destination: URL(string: "https://github.com/OZORDI/JoyCon2Mac")!)
                 
@@ -222,7 +236,11 @@ struct SettingsView: View {
         Binding(
             get: { value.wrappedValue },
             set: {
-                value.wrappedValue = ($0 / step).rounded() * step
+                let snapped = ($0 / step).rounded() * step
+                // A drag reports many positions per snapped step; sending each
+                // one appended a command to control.jsonl every tick.
+                guard abs(snapped - value.wrappedValue) > step / 1000 else { return }
+                value.wrappedValue = snapped
                 daemonBridge.setStickSettings(deadzone: deadzone, sensitivity: stickSensitivity)
             }
         )
@@ -235,7 +253,49 @@ struct SettingsView: View {
         "autoReconnect", "showNotifications", "sdlOnlyMode", "logLevel",
         "deadzone", "stickSensitivity"
     ]
-    private static let exportedPrefixes = ["mouse.", "railBinding."]
+    private static let exportedPrefixes = ["mouse.", "railBinding.", "gyro.", "diagnostics."]
+
+    /// Accepted ranges for imported numbers, matching the controls that edit
+    /// them. Out-of-range values used to be stored as-is: the daemon used them
+    /// while the sliders could not show them.
+    private static let importRanges: [String: ClosedRange<Double>] = [
+        "deadzone": 0.0...0.3,
+        "stickSensitivity": 0.5...2.0,
+        "mouse.gyroStickFullRate": 30...720,
+        "mouse.gyroStickMinimumOutput": 0...0.5,
+        "mouse.gyroStickResponseCurve": 0.25...4,
+        "mouse.gyroStickFullTilt": 5...60,
+        "mouse.gyroStickStyle": 0...1
+    ]
+    private static let booleanKeys: Set<String> = [
+        "autoReconnect", "showNotifications", "sdlOnlyMode",
+        "mouse.gyroAimingEnabled", "gyro.showRawValues", "gyro.invertRightAxes",
+        "diagnostics.inputTrace"
+    ]
+
+    /// The value to store for an imported key, or nil if its type or range
+    /// is wrong.
+    private static func validatedImportValue(_ key: String, _ value: Any) -> Any? {
+        if booleanKeys.contains(key) {
+            if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue
+            }
+            return nil
+        }
+        if let range = importRanges[key] {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite else { return nil }
+            let clamped = min(max(number.doubleValue, range.lowerBound), range.upperBound)
+            return key == "mouse.gyroStickStyle" ? Int(clamped.rounded()) : clamped
+        }
+        // Anything else must keep the type it already has, if it has one.
+        if let existing = UserDefaults.standard.object(forKey: key) {
+            if existing is String { return value as? String }
+            if existing is NSNumber { return value as? NSNumber }
+            return nil
+        }
+        return (value is String || value is NSNumber) ? value : nil
+    }
 
     private static func isExportedKey(_ key: String) -> Bool {
         exportedKeys.contains(key) || exportedPrefixes.contains(where: key.hasPrefix)
@@ -290,13 +350,26 @@ struct SettingsView: View {
                 // Only known keys with plain values are accepted, so a file
                 // from elsewhere cannot plant arbitrary preferences.
                 let defaults = UserDefaults.standard
-                for (key, value) in config where Self.isExportedKey(key) {
-                    if value is String || value is NSNumber {
-                        defaults.set(value, forKey: key)
+                var skipped: [String] = []
+                for (key, value) in config {
+                    guard Self.isExportedKey(key),
+                          let accepted = Self.validatedImportValue(key, value) else {
+                        skipped.append(key)
+                        continue
                     }
+                    defaults.set(accepted, forKey: key)
                 }
-                // The daemon reads all of these when it starts.
-                daemonBridge.restartDaemon()
+                // The daemon reads all of these when it starts; if it is
+                // switched off they apply at the next start.
+                if daemonBridge.isDaemonRunning { daemonBridge.restartDaemon() }
+                if !skipped.isEmpty {
+                    let alert = NSAlert()
+                    alert.messageText = "Some settings were not imported"
+                    alert.informativeText = "Unknown keys or values of the wrong type: "
+                        + skipped.sorted().joined(separator: ", ")
+                    alert.alertStyle = .informational
+                    alert.runModal()
+                }
             } catch {
                 presentError("Could not import that configuration file.", error)
             }
@@ -326,7 +399,7 @@ struct SettingsView: View {
             }
             loginItemMessage = LoginItem.setEnabled(false)
             launchAtLogin = LoginItem.isEnabled
-            daemonBridge.restartDaemon()
+            if daemonBridge.isDaemonRunning { daemonBridge.restartDaemon() }
         }
     }
 }

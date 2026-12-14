@@ -2,6 +2,10 @@
 
 JoyCon2Mac is a native macOS driver and companion app for Nintendo Switch 2 Joy-Cons. It connects to the Joy-Cons over Bluetooth Low Energy, then exposes virtual HID devices through a DriverKit system extension so macOS apps can see a real controller and mouse.
 
+<p align="center">
+  <img src="docs/images/controllers.png" alt="JoyCon2Mac Controllers page showing Joy-Con L and Joy-Con R connected, each with battery, temperature, packet count and mouse mode" width="760">
+</p>
+
 ## Install First
 
 ### Important Security Requirement
@@ -47,6 +51,8 @@ open build/JoyCon2Mac.app
 ```text
 build/JoyCon2Mac.app/Contents/Library/SystemExtensions/
 ```
+
+The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (`version.sh`), so tag the release commit before building release assets. The build number is the commit count, and builds made after the tag or with uncommitted changes say so (for example `0.1.6 + 2 commits` or `0.1.6 (modified)`).
 
 ## What Works
 
@@ -201,6 +207,7 @@ joycon2-mac-driver/
 │   ├── PairingManager.h/mm
 │   ├── JoyConDecoder.h/cpp
 │   ├── TelemetryStream.h/cpp
+│   ├── GyroStickShaper.h
 │   ├── MouseEmitter.h/mm
 │   └── DriverKitClient.h/mm
 ├── JoyCon2MacApp/
@@ -214,6 +221,7 @@ joycon2-mac-driver/
 │   ├── SettingsView.swift
 │   ├── DriverExtensionInstaller.swift
 │   ├── SystemIntegration.swift
+│   ├── AppVersion.swift
 │   └── LiquidGlassSupport.swift
 └── VirtualJoyConDriver/
     ├── VirtualJoyConDriver.iig

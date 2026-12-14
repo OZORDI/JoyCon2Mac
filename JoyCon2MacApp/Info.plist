@@ -14,10 +14,11 @@
     <string>JoyCon2Mac</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <!-- Stamped at build time by version.sh from the release tag. -->
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>0.0.0</string>
     <key>CFBundleVersion</key>
-    <string>2026.05.05</string>
+    <string>0</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSBluetoothAlwaysUsageDescription</key>

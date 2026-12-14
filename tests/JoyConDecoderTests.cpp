@@ -113,8 +113,21 @@ void TestStickTuningAndRecalibration() {
 
     SetStickTuning(0.08f, 2.0f);
     const StickData boosted = DecodeLeft(2048 + 205, 2048);
-    ExpectNear(static_cast<float>(boosted.x), 2.0f * static_cast<float>(base.x), 4.0f,
-               "sensitivity scales stick output");
+    Expect(boosted.x > base.x, "higher sensitivity responds more to a small deflection");
+
+    // Full travel (~1200 raw counts) reaches full output at any sensitivity.
+    SetStickTuning(0.08f, 0.5f);
+    Expect(DecodeLeft(2048 + 1250, 2048).x >= 32000, "low sensitivity still reaches full tilt");
+    SetStickTuning(0.08f, 2.0f);
+    Expect(DecodeLeft(2048 + 1250, 2048).x >= 32000, "high sensitivity reaches full tilt");
+
+    // No jump at the deadzone edge: just past it the output is small.
+    SetStickTuning(0.08f, 1.0f);
+    const StickData edge = DecodeLeft(2048 + 170, 2048);   // 0.083 of half-range
+    Expect(edge.x > 0 && edge.x < 0.03f * 32767, "output starts near zero at the deadzone edge");
+
+    // Round deadzone: a diagonal inside it gives nothing.
+    Expect(DecodeLeft(2048 + 110, 2048 + 110).x == 0, "diagonal inside the round deadzone is zero");
 
     SetStickTuning(0.9f, 100.0f);
     ExpectNear(GetStickDeadzone(), 0.5f, 0.0001f, "deadzone is clamped");

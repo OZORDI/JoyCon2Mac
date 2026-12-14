@@ -65,7 +65,10 @@ enum LoginItem {
                 if SMAppService.mainApp.status != .enabled {
                     try SMAppService.mainApp.register()
                 }
-            } else if SMAppService.mainApp.status == .enabled {
+            } else if SMAppService.mainApp.status != .notRegistered {
+                // Also unregister while still awaiting approval; otherwise a
+                // later approval in System Settings would launch the app at
+                // login even though the user turned it off.
                 try SMAppService.mainApp.unregister()
             }
             if enabled, SMAppService.mainApp.status == .requiresApproval {

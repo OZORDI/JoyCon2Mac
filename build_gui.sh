@@ -56,9 +56,9 @@ cat > "$HELPER_CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>0.0.0</string>
     <key>CFBundleVersion</key>
-    <string>2026.05.05</string>
+    <string>0</string>
     <key>LSBackgroundOnly</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
@@ -72,6 +72,13 @@ cat > "$HELPER_CONTENTS/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+# Version, build number and commit come from the release tag (version.sh), so
+# the About section always matches the release a build was made from.
+source "$ROOT_DIR/version.sh"
+stamp_version_plist "$CONTENTS_DIR/Info.plist"
+stamp_version_plist "$HELPER_CONTENTS/Info.plist"
+echo "Version $APP_VERSION (build $APP_BUILD, $APP_COMMIT, +$APP_COMMITS_SINCE commits, dirty=$APP_DIRTY)"
 
 swiftc \
     -target arm64-apple-macosx13.0 \
