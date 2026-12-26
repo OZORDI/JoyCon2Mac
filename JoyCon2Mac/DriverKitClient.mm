@@ -89,6 +89,7 @@ static const CFTimeInterval kUserActivityIntervalSeconds = 2.0;
     CFTimeInterval _lastConnectAttempt;
     CFTimeInterval _lastUserActivity;
     IOPMAssertionID _userActivityAssertion;
+    NSUInteger _generationWithoutMotion;   // 0: none
 }
 
 - (instancetype)init {
@@ -247,6 +248,27 @@ static const CFTimeInterval kUserActivityIntervalSeconds = 2.0;
 - (BOOL)postGamepadReport:(struct JoyConReportData)report {
     // Method selector 0 for postGamepadReport
     return [self callSelector:0 input:&report inputSize:sizeof(report) operation:"post gamepad report"];
+}
+
+- (BOOL)postMotionReport:(struct JoyConMotionReportData)report {
+    io_connect_t connection = [self liveConnection];
+    if (connection == IO_OBJECT_NULL) return NO;
+    @synchronized (self) {
+        if (_generationWithoutMotion == _connectionGeneration) return NO;
+    }
+    size_t outputSize = 0;
+    // Method selector 6 for postMotionReport
+    kern_return_t ret = IOConnectCallStructMethod(connection, 6, &report, sizeof(report), NULL, &outputSize);
+    if (ret == kIOReturnUnsupported) {
+        // An older driver. The connection is fine, so this must not count as
+        // a failure that reopens it.
+        @synchronized (self) {
+            _generationWithoutMotion = _connectionGeneration;
+        }
+        NSLog(@"[DriverKitClient] The installed driver has no motion support; update it from the app");
+        return NO;
+    }
+    return [self noteResult:ret forConnection:connection operation:"post motion report"];
 }
 
 - (BOOL)postMouseReport:(struct JoyConMouseReportData)report {

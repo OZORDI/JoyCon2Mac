@@ -62,6 +62,7 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 - Exposes a virtual DualSense controller for Chrome, macOS GameController clients, SDL, RPCS3, Ryujinx, Game Pass, GeForce NOW, and other cloud gaming apps.
 - Supports face buttons, D-pad, shoulders, ZL/ZR, sticks, stick clicks, Plus/Minus, Home, Capture, Chat/C, and rail buttons.
 - Routes DualSense rumble output back to both Joy-Cons.
+- Sends gyro and accelerometer data through the virtual DualSense, for games with motion controls. The right Joy-Con stands for the pair; with the gyro source set to Left, or without a right Joy-Con, the left one does. Nothing is sent while it lies still. Needs the driver from the same release: after an update, install the driver again from the app.
 - Provides `SDL Only Mode`, which exposes only the DualSense-compatible HID path and hides the generic Joy-Con/mouse devices from strict clients. This fixes duplicate-controller and connect/disconnect churn in cloud apps.
 - Keeps stable HID identity fields, including serials and nonzero location IDs, so apps are less likely to treat the virtual devices as hotplug churn.
 
@@ -209,6 +210,7 @@ joycon2-mac-driver/
 │   ├── TelemetryStream.h/cpp
 │   ├── GyroStickShaper.h
 │   ├── OrientationTracker.h
+│   ├── DualSenseMotion.h
 │   ├── MouseEmitter.h/mm
 │   └── DriverKitClient.h/mm
 ├── JoyCon2MacApp/

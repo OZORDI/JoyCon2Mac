@@ -123,6 +123,7 @@ set(HEADERS
     JoyCon2Mac/MouseEmitter.h
     JoyCon2Mac/GyroStickShaper.h
     JoyCon2Mac/OrientationTracker.h
+    JoyCon2Mac/DualSenseMotion.h
 )
 
 add_executable(joycon2mac ${SOURCES} ${HEADERS})
@@ -173,6 +174,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
     )
     add_test(NAME telemetry_stream_tests COMMAND telemetry_stream_tests)
+
+    add_executable(dualsense_motion_tests
+        tests/DualSenseMotionTests.cpp
+    )
+    target_include_directories(dualsense_motion_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+    )
+    add_test(NAME dualsense_motion_tests COMMAND dualsense_motion_tests)
 
     add_executable(gyro_stick_shaper_tests
         tests/GyroStickShaperTests.cpp

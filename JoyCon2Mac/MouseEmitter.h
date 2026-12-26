@@ -170,6 +170,10 @@ typedef struct {
 // Tracked orientation of one Joy-Con; not valid() until it has sent motion data.
 - (OrientationTracker)orientationForSide:(JoyConSide)side;
 
+// The latest motion of one Joy-Con without the gyro's zero-rate offset, and its
+// time on the host's clock. NO if it has not sent any for a moment.
+- (BOOL)copyMotion:(MotionData *)motion timestamp:(double *)timestamp forSide:(JoyConSide)side;
+
 - (instancetype)initWithDriverClient:(DriverKitClient *)client;
 
 // Feed a fresh Joy-Con input buffer. Replaces the Right-only method. The

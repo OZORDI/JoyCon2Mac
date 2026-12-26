@@ -4,6 +4,7 @@
 #import "DriverKitClient.h"
 #import "MouseEmitter.h"
 #include "JoyConDecoder.h"
+#include "DualSenseMotion.h"
 #include "TelemetryStream.h"
 #include <iostream>
 #include <iomanip>
@@ -875,6 +876,40 @@ static void superviseDriverAndHeartbeat() {
     }
 }
 
+// Called for each packet; only those of the Joy-Con that stands for the pair
+// are passed on. A Joy-Con that is used as a mouse is no part of the gamepad.
+static void sendDualSenseMotion(JoyConSide side) {
+    static MotionGate gate;
+    if (!g_driverClient || !g_mouseEmitter) {
+        return;
+    }
+    MotionData left, right;
+    double leftTime = 0, rightTime = 0;
+    const bool leftUsable = [g_mouseEmitter copyMotion:&left timestamp:&leftTime forSide:JoyConSide::Left]
+        && ![g_mouseEmitter isSideMouseOwned:JoyConSide::Left];
+    const bool rightUsable = [g_mouseEmitter copyMotion:&right timestamp:&rightTime forSide:JoyConSide::Right]
+        && ![g_mouseEmitter isSideMouseOwned:JoyConSide::Right];
+    if (side != ChooseDualSenseMotionSide(g_mouseEmitter.gyroSource == GyroMouseSourceLeft, leftUsable, rightUsable)
+        || !(side == JoyConSide::Left ? leftUsable : rightUsable)) {
+        return;
+    }
+    MotionData motion = side == JoyConSide::Left ? left : right;
+    const double time = side == JoyConSide::Left ? leftTime : rightTime;
+    const MotionGate::Result result = gate.update(motion, time);
+    if (result == MotionGate::kSkip) {
+        return;
+    }
+    if (result == MotionGate::kSendAtRest) {
+        motion.gyroX = motion.gyroY = motion.gyroZ = 0;
+    }
+    const DualSenseMotion counts = ToDualSenseMotion(motion);
+    JoyConMotionReportData report = {};
+    memcpy(report.gyro, counts.gyro, sizeof(report.gyro));
+    memcpy(report.accel, counts.accel, sizeof(report.accel));
+    report.timestamp = static_cast<uint32_t>(static_cast<uint64_t>(time * 1e6));
+    [g_driverClient postMotionReport:report];
+}
+
 static void sendSDLOnlyKeepalive() {
     if (!g_sdlOnlyMode || !g_enableGamepad || !g_driverClient || !g_haveLastGamepadReport) {
         return;
@@ -1344,6 +1379,8 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
         if (reportChanged) {
             traceRightStickTransmit(g_state.packetCount, side, report);
         }
+
+        sendDualSenseMotion(side);
 
         // [GYRO] One line per packet while gyro aiming is selected: the ZL bit
         // exactly as the left Joy-Con last sent it, whether activation counts
