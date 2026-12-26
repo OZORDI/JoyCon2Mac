@@ -662,6 +662,19 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
     [self resetGyroOutputState];
 }
 
+- (BOOL)copyMotion:(MotionData *)motion timestamp:(double *)timestamp forSide:(JoyConSide)side {
+    @synchronized (self) {
+        const GyroPointerSample &sample = side == JoyConSide::Left ? _gyroLeft : _gyroRight;
+        if (!sample.valid || MonotonicSeconds() - sample.timestamp > kGyroFreshSeconds) return NO;
+        *motion = sample.motion;
+        motion->gyroX -= sample.biasX;
+        motion->gyroY -= sample.biasY;
+        motion->gyroZ -= sample.biasZ;
+        *timestamp = sample.timestamp;
+        return YES;
+    }
+}
+
 - (void)requestGyroCalibration {
     @synchronized (self) {
         // Aiming stays enabled. Output is held while the manual pass runs

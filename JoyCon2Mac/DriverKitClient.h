@@ -15,6 +15,14 @@ struct JoyConReportData {
     uint8_t triggerR;
 };
 
+// Motion for the DualSense device only, already in its axes and units: gyro in
+// 1/16 deg/s, accelerometer in 1/8192 G, time in microseconds.
+struct JoyConMotionReportData {
+    int16_t gyro[3];
+    int16_t accel[3];
+    uint32_t timestamp;
+};
+
 struct JoyConMouseReportData {
     uint8_t buttons; // Left=1, Right=2, Middle=4, Back=8, Forward=16
     int16_t deltaX;
@@ -63,6 +71,8 @@ struct JoyConHIDModeData {
 // caller can keep it as "not sent". A dead connection is reopened
 // automatically; nothing here blocks beyond the IOKit call itself.
 - (BOOL)postGamepadReport:(struct JoyConReportData)report;
+// NO also when the installed driver is older than this and has no motion.
+- (BOOL)postMotionReport:(struct JoyConMotionReportData)report;
 - (BOOL)postMouseReport:(struct JoyConMouseReportData)report;
 - (BOOL)postKeyboardReport:(struct JoyConKeyboardReportData)report;
 - (BOOL)postNFCReport:(struct JoyConNFCReportData)report;

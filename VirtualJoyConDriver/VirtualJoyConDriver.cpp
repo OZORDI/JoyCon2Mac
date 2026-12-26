@@ -106,12 +106,14 @@ enum : uint64_t {
     kVirtualJoyConSelectorRumble  = 3,
     kVirtualJoyConSelectorHIDMode = 4,
     kVirtualJoyConSelectorKeyboard = 5,
-    kVirtualJoyConSelectorCount   = 6
+    kVirtualJoyConSelectorMotion  = 6,
+    kVirtualJoyConSelectorCount   = 7
 };
 
 enum : uint8_t {
     kDualSenseInputReportId           = 0x01,
     kDualSenseOutputReportId          = 0x02,
+    kDualSenseCalibrationFeatureReportId = 0x05,
     kDualSenseSerialFeatureReportId   = 0x09,
     kDualSenseFirmwareFeatureReportId = 0x20,
     kDualSenseNeutralHat              = 0x08
@@ -317,7 +319,7 @@ const uint8_t VirtualDualSenseDescriptor[] = {
     0x75, 0x01,        //   Report Size (1)
     0x81, 0x02,        //   Input (Data,Var,Abs)
 
-    // Remaining bytes: buttons3, packet sequence, inert sensors, timestamp.
+    // Remaining bytes: buttons3, packet sequence, sensors, timestamp.
     0x06, 0x00, 0xFF,  //   Usage Page (Vendor Defined 0xFF00)
     0x09, 0x21,        //   Usage (0x21)
     0x15, 0x00,        //   Logical Minimum (0)
@@ -334,6 +336,12 @@ const uint8_t VirtualDualSenseDescriptor[] = {
     0x91, 0x02,        //   Output (Data,Var,Abs)
 
     // Feature reports used by common DualSense probing paths.
+    0x85, 0x05,        //   Report ID (5)
+    0x09, 0x25,        //   Usage (0x25)
+    0x95, 0x28,        //   Report Count (40)
+    0x75, 0x08,        //   Report Size (8)
+    0xB1, 0x02,        //   Feature (Data,Var,Abs)
+
     0x85, 0x09,        //   Report ID (9)
     0x09, 0x23,        //   Usage (0x23)
     0x95, 0x3F,        //   Report Count (63)
@@ -875,8 +883,22 @@ kern_return_t VirtualJoyConDualSenseDevice::getReport(IOMemoryDescriptor * repor
         reportId = kDualSenseSerialFeatureReportId;
     }
 
+    size_t featureLength = sizeof(feature);
     feature[0] = reportId;
-    if (reportId == kDualSenseSerialFeatureReportId) {
+    if (reportId == kDualSenseCalibrationFeatureReportId) {
+        // What the sensors read at a known speed and at 1 G. The daemon sends
+        // values without an offset, so this only states the units: 16 counts
+        // per deg/s and 8192 per G.
+        static const int16_t kCalibration[] = {
+            0, 0, 0,                                    // gyro offsets
+            8640, -8640, 8640, -8640, 8640, -8640,      // pitch, yaw, roll at +/- the speed
+            540, 540,                                   // the speed in deg/s
+            8192, -8192, 8192, -8192, 8192, -8192       // X, Y, Z at +/-1 G
+        };
+        static_assert(sizeof(kCalibration) == 34, "Calibration layout of the DualSense");
+        memcpy(&feature[1], kCalibration, sizeof(kCalibration));
+        featureLength = 41;
+    } else if (reportId == kDualSenseSerialFeatureReportId) {
         feature[1] = 0x11;
         feature[2] = 0x22;
         feature[3] = 0x33;
@@ -888,14 +910,14 @@ kern_return_t VirtualJoyConDualSenseDevice::getReport(IOMemoryDescriptor * repor
         feature[45] = 0x02;
     }
 
-    kern_return_t ret = CopyBytesToDescriptor(report, feature, sizeof(feature));
+    kern_return_t ret = CopyBytesToDescriptor(report, feature, featureLength);
     if (ret == kIOReturnSuccess) {
-        CompleteReport(action, kIOReturnSuccess, static_cast<uint32_t>(sizeof(feature)));
+        CompleteReport(action, kIOReturnSuccess, static_cast<uint32_t>(featureLength));
     }
     return ret;
 }
 
-kern_return_t VirtualJoyConDualSenseDevice::dispatchDualSenseReport(JoyConReportData reportData) {
+kern_return_t VirtualJoyConDualSenseDevice::dispatchDualSenseReport(JoyConReportData reportData, JoyConMotionReportData motion) {
     static uint8_t reportCounter = 0;
     static uint32_t packetSequence = 0;
 
@@ -956,6 +978,14 @@ kern_return_t VirtualJoyConDualSenseDevice::dispatchDualSenseReport(JoyConReport
     if (HasButton(buttons, kJoyConButtonCapture)) {
         report.buttons2 |= 0x02;
     }
+
+    report.gyroX  = motion.gyro[0];
+    report.gyroY  = motion.gyro[1];
+    report.gyroZ  = motion.gyro[2];
+    report.accelX = motion.accel[0];
+    report.accelY = motion.accel[1];
+    report.accelZ = motion.accel[2];
+    report.sensorTimestamp = motion.timestamp * 3;   // counts thirds of a microsecond
 
     memcpy(report.packetSequence, &packetSequence, sizeof(report.packetSequence));
     packetSequence++;
@@ -1169,6 +1199,10 @@ struct VirtualJoyConUserClient_IVars {
     VirtualJoyConMouseDevice * mouseDevice;
     VirtualJoyConKeyboardDevice * keyboardDevice;
     bool sdlOnlyMode;
+    // The DualSense report holds both, but they arrive separately: buttons
+    // only when they change, motion all the time.
+    JoyConReportData gamepadReport;
+    JoyConMotionReportData motionReport;
 };
 
 static kern_return_t ensureGamepadDevice(VirtualJoyConUserClient * self);
@@ -1408,13 +1442,18 @@ static kern_return_t PostGamepadReport(OSObject * target, void * reference, IOUs
     }
     JoyConReportData report = {};
     memcpy(&report, bytes, sizeof(report));
+    JoyConMotionReportData motion = {};
+    if (client->ivars) {
+        client->ivars->gamepadReport = report;
+        motion = client->ivars->motionReport;
+    }
 
     if (client->ivars && client->ivars->sdlOnlyMode) {
         kern_return_t dsCreate = ensureDualSenseDevice(client);
         if (dsCreate != kIOReturnSuccess || !client->ivars->dualSenseDevice) {
             return dsCreate == kIOReturnSuccess ? kIOReturnNotAttached : dsCreate;
         }
-        return client->ivars->dualSenseDevice->dispatchDualSenseReport(report);
+        return client->ivars->dualSenseDevice->dispatchDualSenseReport(report, motion);
     }
 
     kern_return_t kr = ensureGamepadDevice(client);
@@ -1430,7 +1469,7 @@ static kern_return_t PostGamepadReport(OSObject * target, void * reference, IOUs
 
     kern_return_t dsCreate = ensureDualSenseDevice(client);
     if (dsCreate == kIOReturnSuccess && client->ivars && client->ivars->dualSenseDevice) {
-        kern_return_t dsReport = client->ivars->dualSenseDevice->dispatchDualSenseReport(report);
+        kern_return_t dsReport = client->ivars->dualSenseDevice->dispatchDualSenseReport(report, motion);
         if (dsReport != kIOReturnSuccess) {
             os_log(OS_LOG_DEFAULT,
                    "VirtualJoyConUserClient: DualSense report failed 0x%x", dsReport);
@@ -1441,6 +1480,29 @@ static kern_return_t PostGamepadReport(OSObject * target, void * reference, IOUs
     }
 
     return primary;
+}
+
+// Goes to the DualSense device alone. The generic gamepad has no sensors, and
+// some games take each of its reports for a new press.
+static kern_return_t PostMotionReport(OSObject * target, void * reference, IOUserClientMethodArguments * arguments) {
+    (void)reference;
+
+    VirtualJoyConUserClient * client = OSDynamicCast(VirtualJoyConUserClient, target);
+    if (!client || !client->ivars || !arguments || !arguments->structureInput) {
+        return kIOReturnBadArgument;
+    }
+    const void * bytes = arguments->structureInput->getBytesNoCopy(0, sizeof(JoyConMotionReportData));
+    if (!bytes) {
+        return kIOReturnBadArgument;
+    }
+    memcpy(&client->ivars->motionReport, bytes, sizeof(JoyConMotionReportData));
+
+    kern_return_t ret = ensureDualSenseDevice(client);
+    if (ret != kIOReturnSuccess || !client->ivars->dualSenseDevice) {
+        return ret == kIOReturnSuccess ? kIOReturnNotAttached : ret;
+    }
+    return client->ivars->dualSenseDevice->dispatchDualSenseReport(client->ivars->gamepadReport,
+                                                                   client->ivars->motionReport);
 }
 
 static kern_return_t PostMouseReport(OSObject * target, void * reference, IOUserClientMethodArguments * arguments) {
@@ -1588,6 +1650,7 @@ kern_return_t VirtualJoyConUserClient::ExternalMethod(
         { CopyRumbleReport,  0, 0, 0,                             0, sizeof(JoyConRumbleReportData) },
         { SetHIDMode,        0, 0, sizeof(JoyConHIDModeData),      0, 0 },
         { PostKeyboardReport,0, 0, sizeof(JoyConKeyboardReportData), 0, 0 },
+        { PostMotionReport,  0, 0, sizeof(JoyConMotionReportData),   0, 0 },
     };
 
     if (selector >= kVirtualJoyConSelectorCount) {
