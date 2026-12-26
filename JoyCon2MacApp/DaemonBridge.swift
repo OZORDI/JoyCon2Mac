@@ -497,7 +497,7 @@ enum NFCDecoder {
 // explicitly recommend running data ingest on a background queue and
 // publishing to main via a throttled pipeline.
 //
-// The transport is now a named pipe: FileHandle wakes only when bytes arrive,
+// The transport is now a named pipe: its reader wakes only when bytes arrive,
 // and consumed state never accumulates on disk. JSON parsing remains on a
 // serial background queue, state is coalesced at 30 Hz, and high-rate
 // ControllerState publication is isolated in ControllerStore. Telemetry text
@@ -543,7 +543,7 @@ class DaemonBridge: ObservableObject {
     private var lastIngestTime: [String: Date] = [:]
     private let controllerUpdateInterval: TimeInterval = 1.0 / 30.0
     private var shouldRestartAfterTermination = false
-    private var daemonStreamHandle: FileHandle?
+    private var daemonStream: DescriptorReader?
     private var daemonStreamPath: URL?
     // Path the daemon polls for GUI → daemon commands (mouse-mode toggle etc).
     // Stored as URL so we can append with NSFileHandle without re-resolving
@@ -762,7 +762,7 @@ class DaemonBridge: ObservableObject {
             try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
             // State is a live IPC stream, not a durable log. Replacing the old
             // append-only daemon.jsonl with a FIFO prevents controller frames
-            // from accumulating gigabytes on disk and lets FileHandle wake us
+            // from accumulating gigabytes on disk and lets dispatch wake us
             // only when the daemon has data.
             let streamPath = supportDir.appendingPathComponent("daemon.jsonl")
             try prepareDaemonStream(at: streamPath)
@@ -959,25 +959,16 @@ class DaemonBridge: ObservableObject {
             )
         }
 
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         daemonStreamPath = path
-        daemonStreamHandle = handle
-        handle.readabilityHandler = { [weak self] readableHandle in
-            let data = readableHandle.availableData
-            guard !data.isEmpty, let output = String(data: data, encoding: .utf8) else {
-                return
-            }
-            self?.ingestQueue.async { [weak self] in
-                self?.parseDaemonOutputOnIngestQueue(output)
-            }
+        daemonStream = DescriptorReader(descriptor: descriptor, queue: ingestQueue) { [weak self] data in
+            guard let output = String(data: data, encoding: .utf8) else { return }
+            self?.parseDaemonOutputOnIngestQueue(output)
         }
     }
 
     private func stopDaemonStream() {
-        let handle = daemonStreamHandle
-        daemonStreamHandle = nil
-        handle?.readabilityHandler = nil
-        try? handle?.close()
+        daemonStream?.cancel()
+        daemonStream = nil
 
         let traceHandle = traceFileHandle
         traceFileHandle = nil
@@ -1790,12 +1781,7 @@ class DaemonBridge: ObservableObject {
         // Unread bytes in the pipe mean the daemon is talking and this app is
         // the one that is behind (App Nap, a busy main thread). Only an empty
         // pipe plus silence means the daemon itself has stopped.
-        if let descriptor = daemonStreamHandle?.fileDescriptor {
-            var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-            if poll(&pollDescriptor, 1, 0) > 0, pollDescriptor.revents & Int16(POLLIN) != 0 {
-                return
-            }
-        }
+        if daemonStream?.hasUnreadData == true { return }
         recoverDaemon(reason: String(format: "Daemon sent nothing for %.0f seconds", silence))
     }
 
