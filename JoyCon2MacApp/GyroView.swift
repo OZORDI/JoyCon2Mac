@@ -22,12 +22,8 @@ import SwiftUI
 // on desk, face up → both sides should read accel ≈ (0, 0, +1 G). If
 // the right reads (0, 0, -1 G), flip the toggle.
 //
-// Grip-frame display math. In the Joy-Con grip poses we observed, the user's
-// upright/forward tilt lands on the raw Y/Z gravity plane, so the UI presents
-// that as pitch. The raw X tilt is presented as roll.
-//   pitch = atan2( ay, az)
-//   roll  = atan2(-ax, sqrt(ay² + az²))
-//   yaw   = ∫ gz dt                        (around Z, drifts — no mag.)
+// The daemon turns these readings into an orientation (OrientationTracker.h);
+// this pane shows that orientation next to the raw rates and forces.
 
 import simd
 
@@ -84,7 +80,7 @@ struct GyroView: View {
                          gyro:  SIMD3(c.gyroX,  sy * c.gyroY,  sz * c.gyroZ))
     }
 
-    // Sample that actually drives the filter, depending on the picker.
+    // Sample shown in the bars, depending on the picker.
     private var fusedSample: IMUSample? {
         switch gyroSource {
         case .left:  return canonicalLeft
@@ -95,6 +91,18 @@ struct GyroView: View {
             }
             return canonicalLeft ?? canonicalRight
         }
+    }
+
+    // Tracked orientations, nil while that Joy-Con is not sending motion.
+    private var leftOrientation: simd_quatd? {
+        guard let c = leftController, c.isConnected else { return nil }
+        return c.orientation.map { simd_quatd(vector: $0) }
+    }
+    private var rightOrientation: simd_quatd? {
+        guard let c = rightController, c.isConnected, let vector = c.orientation else { return nil }
+        let q = simd_quatd(vector: vector)
+        // Negating Y and Z is a half turn of the body frame about X.
+        return invertRightAxes ? q * simd_quatd(ix: 1, iy: 0, iz: 0, r: 0) : q
     }
 
     private func combineSamples(_ left: IMUSample, _ right: IMUSample) -> IMUSample? {
@@ -151,7 +159,7 @@ struct GyroView: View {
             .labelsHidden()
             .frame(width: 220)
         } content: {
-            JoyConOrientationView(sample: fusedSample)
+            JoyConOrientationView(left: leftOrientation, right: rightOrientation, source: gyroSource)
 
             Text("Source: \(gyroSource.rawValue) · pitch and roll are gravity-locked, yaw drifts (no magnetometer)")
                 .font(.caption)
@@ -290,165 +298,59 @@ struct MotionBar: View {
     }
 }
 
-// MARK: - Complementary filter (owns orientation state across re-renders)
-
-// Why its own ObservableObject: SwiftUI rebuilds the parent on every @Published
-// change. Keeping the filter state as @State on a View would reset it every
-// frame. Moving it into an ObservableObject scoped to the visualiser lets the
-// filter integrate continuously while the rest of the UI redraws freely.
-private final class OrientationFilter: ObservableObject {
-    // Current orientation in degrees (canonical body-frame Euler angles).
-    @Published var pitch: Double = 0
-    @Published var roll:  Double = 0
-    @Published var yaw:   Double = 0
-
-    private var lastTimestamp: TimeInterval?
-
-    // Complementary filter weight. 0.98 gyro / 0.02 accel. At the ~66 Hz
-    // BLE packet rate that gives roughly a 0.7 s time constant — drift
-    // from gyro integration gets corrected by gravity within ~2 seconds,
-    // while the 3D model still tracks fast rotations smoothly.
-    private let alpha: Double = 0.98
-
-    // Gyro noise deadband (°/s). Below this we treat the reading as 0 so
-    // we don't slowly integrate sensor bias into visible yaw drift when
-    // the controller is sitting still.
-    private let gyroDeadband: Double = 1.2
-
-    func reset() {
-        pitch = 0
-        roll = 0
-        yaw = 0
-        lastTimestamp = nil
-    }
-
-    func update(sample: IMUSample) {
-        let now = CACurrentMediaTime()
-        let dt: Double
-        if let last = lastTimestamp {
-            dt = min(0.1, max(0.0, now - last))
-        } else {
-            dt = 0.0
-        }
-        lastTimestamp = now
-
-        let gx = abs(sample.gyro.x) < gyroDeadband ? 0 : sample.gyro.x
-        let gy = abs(sample.gyro.y) < gyroDeadband ? 0 : sample.gyro.y
-        let gz = abs(sample.gyro.z) < gyroDeadband ? 0 : sample.gyro.z
-
-        // Display convention: raw X/Y are preserved, but the grip's
-        // upright/forward tilt is presented as pitch instead of roll.
-        let gyroPitch = pitch + gx * dt
-        let gyroRoll  = roll  + gy * dt
-        let gyroYaw   = yaw   + gz * dt
-
-        // Long-term pitch/roll: derive from gravity. Skip if the controller
-        // is in free-fall or being shaken hard (|a| ≈ 0 or ≫ 1 G).
-        let ax = sample.accel.x
-        let ay = sample.accel.y
-        let az = sample.accel.z
-        let magnitude = sqrt(ax * ax + ay * ay + az * az)
-
-        if magnitude > 0.6 && magnitude < 1.6 {
-            let accPitch = atan2( ay, az) * 180.0 / .pi
-            let accRoll  = atan2(-ax, sqrt(ay * ay + az * az)) * 180.0 / .pi
-
-            // Wrap-safe complementary blend. Without the shortest-arc
-            // correction, a reading like accRoll=+179° combined with
-            // gyroRoll=-179° blends to 0°, snapping the model flat when
-            // the user actually crossed the ±180 seam.
-            pitch = blendAngles(gyroPitch, accPitch, alpha: alpha)
-            roll  = blendAngles(gyroRoll,  accRoll,  alpha: alpha)
-        } else {
-            pitch = gyroPitch
-            roll  = gyroRoll
-        }
-        yaw = normalizeAngle(gyroYaw)
-    }
-
-    private func normalizeAngle(_ deg: Double) -> Double {
-        var a = deg.truncatingRemainder(dividingBy: 360.0)
-        if a > 180 { a -= 360 }
-        if a < -180 { a += 360 }
-        return a
-    }
-
-    private func blendAngles(_ gyro: Double, _ accel: Double, alpha: Double) -> Double {
-        // Shortest-arc difference so the blend doesn't cross 0 the wrong way.
-        var diff = accel - gyro
-        while diff > 180  { diff -= 360 }
-        while diff < -180 { diff += 360 }
-        return normalizeAngle(gyro + (1.0 - alpha) * diff)
-    }
-}
-
 // MARK: - Joy-Con 3D visualiser
-//
-// Draws a simple stylised Joy-Con grip that rotates with the fused IMU.
-// We deliberately stay inside SwiftUI rotation3DEffect rather than pulling
-// in SceneKit — the view needs to survive window-close teardown and the
-// previous SceneKit experiment was the source of the earlier
-// NSWindowTransformAnimation crash.
-struct JoyConOrientationView: View {
-    let sample: IMUSample?
 
-    @StateObject private var filter = OrientationFilter()
+struct JoyConOrientationView: View {
+    let left: simd_quatd?
+    let right: simd_quatd?
+    let source: GyroSource
+
+    // The heading each Joy-Con counts as straight ahead. Only yaw needs this:
+    // there is no magnetometer, so its zero is wherever the user says it is.
+    // Per side, because each Joy-Con's heading starts and drifts on its own.
+    @State private var leftHeading: Double?
+    @State private var rightHeading: Double?
+
+    private var orientation: simd_quatd? {
+        let l = left.map { JoyConPose.recentered($0, heading: leftHeading ?? JoyConPose.heading(of: $0)) }
+        let r = right.map { JoyConPose.recentered($0, heading: rightHeading ?? JoyConPose.heading(of: $0)) }
+        switch source {
+        case .left: return l
+        case .right: return r
+        case .fused:
+            if let l, let r { return simd_slerp(l, r, 0.5) }
+            return l ?? r
+        }
+    }
+
+    /// Straight ahead is where a Joy-Con points when its data starts, and again
+    /// when it returns after dropping out.
+    private func startingHeading(_ current: Double?, for q: simd_quatd?) -> Double? {
+        guard let q else { return nil }
+        return current ?? JoyConPose.heading(of: q)
+    }
+
+    private func recenter() {
+        leftHeading = left.map(JoyConPose.heading)
+        rightHeading = right.map(JoyConPose.heading)
+    }
 
     var body: some View {
+        let angles = orientation.map(JoyConPose.angles)
         // The model is content. The readouts and Recenter float above it, so
         // they are the one place in this pane that earns Liquid Glass: the
         // rotating model passes underneath and shows through.
         ZStack(alignment: .bottom) {
-            // Joy-Con silhouette. Rectangle with a circular rail-top —
-            // enough shape that tilt/roll is unambiguous.
-            JoyConShape()
-                .fill(
-                    LinearGradient(
-                        colors: [.blue, Color.blue.opacity(0.55)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .overlay(
-                    // Top-of-controller arrow so you can tell
-                    // pitch-up from pitch-down at a glance.
-                    VStack {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundColor(.white.opacity(0.85))
-                            .padding(.top, 10)
-                        Spacer()
-                    }
-                )
-                .frame(width: 110, height: 220)
-                .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
-                // Rotation order: yaw (Z) around world-up, pitch (X)
-                // around world-east, roll (Y) around world-north. For
-                // a SwiftUI-space cube that faces the camera (+Z out
-                // of the screen), this maps naturally to the Joy-Con
-                // canonical frame.
-                .rotation3DEffect(.degrees(filter.yaw),
-                                  axis: (x: 0, y: 0, z: 1))
-                .rotation3DEffect(.degrees(filter.pitch),
-                                  axis: (x: 1, y: 0, z: 0))
-                .rotation3DEffect(.degrees(-filter.roll),
-                                  axis: (x: 0, y: 1, z: 0))
-                // Disable implicit animations — values update at ~60 Hz
-                // and SwiftUI's default transaction would try to
-                // animate between every pair. The lingering animation
-                // objects were the cause of the earlier
-                // _NSWindowTransformAnimation crash.
-                .animation(nil, value: filter.pitch)
-                .animation(nil, value: filter.roll)
-                .animation(nil, value: filter.yaw)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let orientation {
+                JoyConModelView(orientation: orientation)
+            }
 
             GlassGroup(spacing: 12) {
                 HStack(spacing: 12) {
                     HStack(spacing: 14) {
-                        angleReadout(label: "Pitch", value: filter.pitch, color: .red)
-                        angleReadout(label: "Roll", value: filter.roll, color: .green)
-                        angleReadout(label: "Yaw", value: filter.yaw, color: .blue)
+                        angleReadout(label: "Pitch", value: angles?.pitch ?? 0, color: .red)
+                        angleReadout(label: "Roll", value: angles?.roll ?? 0, color: .green)
+                        angleReadout(label: "Yaw", value: angles?.yaw ?? 0, color: .blue)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
@@ -457,13 +359,13 @@ struct JoyConOrientationView: View {
                     Spacer()
 
                     Button {
-                        filter.reset()
+                        recenter()
                     } label: {
                         Label("Recenter", systemImage: "scope")
                     }
                     .glassButton()
                     .controlSize(.large)
-                    .help("Reset the orientation to the current pose")
+                    .help("Make the direction the Joy-Con is pointing now straight ahead (yaw 0)")
                 }
             }
             .padding(12)
@@ -471,10 +373,12 @@ struct JoyConOrientationView: View {
         .frame(height: 320)
         .well()
         .clipShape(RoundedRectangle(cornerRadius: Layout.wellRadius, style: .continuous))
-        .onChange(of: sample) { newSample in
-            guard let s = newSample else { return }
-            filter.update(sample: s)
-        }
+        .onAppear(perform: recenter)
+        // Uses the value passed in: this form of onChange runs with the view as
+        // it was before the change, where `left` and `right` are still nil when
+        // a Joy-Con first sends data.
+        .onChange(of: left) { leftHeading = startingHeading(leftHeading, for: $0) }
+        .onChange(of: right) { rightHeading = startingHeading(rightHeading, for: $0) }
     }
 
     private func angleReadout(label: String, value: Double, color: Color) -> some View {
@@ -489,16 +393,6 @@ struct JoyConOrientationView: View {
                 .frame(minWidth: 38, alignment: .trailing)
         }
         .font(.callout)
-    }
-}
-
-// Simple rounded rectangle with a tab on top — reads as a Joy-Con enough
-// for orientation feedback without needing a 3D model asset.
-private struct JoyConShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        path.addRoundedRect(in: rect, cornerSize: CGSize(width: 18, height: 18))
-        return path
     }
 }
 

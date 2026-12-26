@@ -35,6 +35,9 @@ struct ControllerState: Identifiable {
     var accelX: Double
     var accelY: Double
     var accelZ: Double
+    /// Body-to-world orientation quaternion tracked by the daemon, as
+    /// (x, y, z, w). Nil until the Joy-Con has sent motion data.
+    var orientation: SIMD4<Double>? = nil
     var mouseX: Int16
     var mouseY: Int16
     var mouseDistance: Int16
@@ -1183,6 +1186,12 @@ class DaemonBridge: ObservableObject {
 
     // MARK: - Snapshot builders (background)
 
+    private func orientationValue(from object: [String: Any]) -> SIMD4<Double>? {
+        let q = SIMD4(doubleValue(object["orientationX"]), doubleValue(object["orientationY"]),
+                      doubleValue(object["orientationZ"]), doubleValue(object["orientationW"]))
+        return (q * q).sum() > 0.5 ? q : nil
+    }
+
     private func buildControllerState(from object: [String: Any]) -> ControllerState {
         let side = stringValue(object["side"], default: "left")
         let normalizedSide = side == "right" ? "right" : "left"
@@ -1228,6 +1237,7 @@ class DaemonBridge: ObservableObject {
             accelX: doubleValue(object["accelX"]),
             accelY: doubleValue(object["accelY"]),
             accelZ: doubleValue(object["accelZ"]),
+            orientation: orientationValue(from: object),
             mouseX: int16Value(object["mouseX"]),
             mouseY: int16Value(object["mouseY"]),
             mouseDistance: int16Value(object["mouseDistance"]),

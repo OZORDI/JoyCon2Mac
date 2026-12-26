@@ -731,6 +731,11 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
             sample.sumX = sample.sumY = sample.sumZ = 0;
         }
         UpdateFusedGravity(sample, previousTimestamp);
+        sample.orientation.update(sample.motion.gyroX - sample.biasX,
+                                  sample.motion.gyroY - sample.biasY,
+                                  sample.motion.gyroZ - sample.biasZ,
+                                  sample.motion.accelX, sample.motion.accelY, sample.motion.accelZ,
+                                  sample.timestamp - previousTimestamp);
         UpdatePointerRates(sample, side);
 
         if (sample.rearmPending && !sample.onSurface) {
@@ -1195,6 +1200,12 @@ static NSString *GyroCalibrationLine(char side, const GyroPointerSample &sample)
     settings.responseCurve = _gyroStickResponseCurve;
     _gyroStickShaper.process(rates.yaw, -rates.pitch, settings,
                              _gyroRightStickX, _gyroRightStickY);
+}
+
+- (OrientationTracker)orientationForSide:(JoyConSide)side {
+    @synchronized (self) {
+        return side == JoyConSide::Left ? _gyroLeft.orientation : _gyroRight.orientation;
+    }
 }
 
 - (GyroDebugState)gyroDebugState {

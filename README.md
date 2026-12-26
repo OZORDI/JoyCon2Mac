@@ -208,6 +208,7 @@ joycon2-mac-driver/
 │   ├── JoyConDecoder.h/cpp
 │   ├── TelemetryStream.h/cpp
 │   ├── GyroStickShaper.h
+│   ├── OrientationTracker.h
 │   ├── MouseEmitter.h/mm
 │   └── DriverKitClient.h/mm
 ├── JoyCon2MacApp/
@@ -217,6 +218,7 @@ joycon2-mac-driver/
 │   ├── GamepadView.swift
 │   ├── MouseView.swift
 │   ├── GyroView.swift
+│   ├── OrientationModel.swift
 │   ├── NFCView.swift
 │   ├── SettingsView.swift
 │   ├── DriverExtensionInstaller.swift

@@ -6,6 +6,7 @@
 #import "DriverKitClient.h"
 #include "JoyConDecoder.h"
 #include "GyroStickShaper.h"
+#include "OrientationTracker.h"
 
 // Mouse mode cycle matches joycon2cpp/testapp/src/testapp.cpp exactly:
 //   0 = OFF, 1 = FAST (sens 1.0), 2 = NORMAL (sens 0.6), 3 = SLOW (sens 0.3)
@@ -85,6 +86,7 @@ struct GyroPointerSample {
     double rearmStillStart = 0;
     uint8_t surfaceFrames = 0;
     uint8_t airFrames = 0;
+    OrientationTracker orientation;   // for the GUI's 3D view
 };
 
 @interface MouseEmitter : NSObject {
@@ -164,6 +166,9 @@ typedef struct {
 } GyroDebugState;
 
 - (GyroDebugState)gyroDebugState;
+
+// Tracked orientation of one Joy-Con; not valid() until it has sent motion data.
+- (OrientationTracker)orientationForSide:(JoyConSide)side;
 
 - (instancetype)initWithDriverClient:(DriverKitClient *)client;
 

@@ -122,6 +122,7 @@ set(HEADERS
     JoyCon2Mac/DriverKitClient.h
     JoyCon2Mac/MouseEmitter.h
     JoyCon2Mac/GyroStickShaper.h
+    JoyCon2Mac/OrientationTracker.h
 )
 
 add_executable(joycon2mac ${SOURCES} ${HEADERS})
@@ -180,6 +181,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
     )
     add_test(NAME gyro_stick_shaper_tests COMMAND gyro_stick_shaper_tests)
+
+    add_executable(orientation_tracker_tests
+        tests/OrientationTrackerTests.cpp
+    )
+    target_include_directories(orientation_tracker_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+    )
+    add_test(NAME orientation_tracker_tests COMMAND orientation_tracker_tests)
 endif()
 
 message(STATUS "Building JoyCon2Mac - Phases 1-5")

@@ -1031,6 +1031,9 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
     const char *gyroActivationSlot2 = g_mouseEmitter ? [g_mouseEmitter.gyroActivationBinding2 UTF8String] : "none";
     const char *gyroActivationSlot3 = g_mouseEmitter ? [g_mouseEmitter.gyroActivationBinding3 UTF8String] : "none";
 
+    const OrientationTracker orientation = g_mouseEmitter
+        ? [g_mouseEmitter orientationForSide:side] : OrientationTracker();
+
     StickData outputRightStick = g_state.rightStick;
     if (g_enableGamepad && g_haveLastGamepadReport) {
         outputRightStick.x = g_lastGamepadReport.stickRX;
@@ -1063,6 +1066,11 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
         << "\"accelX\":" << sideMotion.accelX << ","
         << "\"accelY\":" << sideMotion.accelY << ","
         << "\"accelZ\":" << sideMotion.accelZ << ","
+        // Body-to-world quaternion; all zero until tracking has started.
+        << "\"orientationW\":" << (orientation.valid() ? orientation.w() : 0.0) << ","
+        << "\"orientationX\":" << (orientation.valid() ? orientation.x() : 0.0) << ","
+        << "\"orientationY\":" << (orientation.valid() ? orientation.y() : 0.0) << ","
+        << "\"orientationZ\":" << (orientation.valid() ? orientation.z() : 0.0) << ","
         << "\"mouseX\":" << sideMouse.deltaX << ","
         << "\"mouseY\":" << sideMouse.deltaY << ","
         << "\"mouseDistance\":" << sideMouse.distance << ","
