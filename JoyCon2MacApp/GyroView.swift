@@ -332,9 +332,16 @@ struct JoyConOrientationView: View {
         // they are the one place in this pane that earns Liquid Glass: the
         // rotating model passes underneath and shows through.
         ZStack(alignment: .bottom) {
-            if let orientation {
-                JoyConModelView(orientation: orientation)
+            // The double-click is on this layer rather than the whole panel: a
+            // button inside it would wait out the double-click interval first.
+            ZStack {
+                Color.clear
+                if let orientation {
+                    JoyConModelView(orientation: orientation)
+                }
             }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2, perform: recenter)
 
             GlassGroup(spacing: 12) {
                 HStack(spacing: 12) {
@@ -366,8 +373,6 @@ struct JoyConOrientationView: View {
         .frame(height: 320)
         .well()
         .clipShape(RoundedRectangle(cornerRadius: Layout.wellRadius, style: .continuous))
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2, perform: recenter)
         // Panes stay alive once opened, so onAppear would run only the first
         // time. While hidden this view gets no reports.
         .onChange(of: isActivePane) { if $0 { recenter() } }
