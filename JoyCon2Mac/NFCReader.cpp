@@ -9,7 +9,12 @@ constexpr double kOperationPoll = 0.04;
 constexpr double kIdlePoll = 0.20;
 constexpr int kMaxOperationPolls = 60;
 constexpr int kMaxStaleReads = 5;
-constexpr int kMissingPolls = 8;
+// Poll rounds without the tag before a half-finished read is given up.
+constexpr int kMissingRounds = 2;
+// A tag in the field shows up within one or two status polls of a new round.
+constexpr int kEmptyPolls = 4;
+// The status can keep naming a tag that has left, so look again this often.
+constexpr int kHeldPolls = 5;
 
 std::string Format(const char *format, unsigned a, unsigned b = 0, unsigned c = 0) {
     char text[96];
@@ -29,14 +34,14 @@ void NFCReader::Start() {
 
 void NFCReader::Stop() {
     if (!active()) return;
-    if (writePending_) FinishWrite("Writing was cancelled.");
+    AbandonWrite("Writing was cancelled.");
     phase_ = Phase::Off;
     pending_ = 0;
     if (send) send(nfc::kStopPolling, 0, {});
 }
 
 void NFCReader::Write(const Bytes &uid, const Bytes &user) {
-    if (writePending_) FinishWrite("Replaced by a newer write.");
+    AbandonWrite("Replaced by a newer write.");
     writePending_ = true;
     verifying_ = false;
     writeFilter_ = nfc::TagFilter::Any;
@@ -119,7 +124,8 @@ bool NFCReader::OnResponse(const uint8_t *frame, size_t length) {
                 break;
             }
             phase_ = Phase::WaitTag;
-            missing_ = 0;
+            emptyPolls_ = 0;
+            heldPolls_ = 0;
             Schedule(kOperationPoll);
             break;
 
@@ -203,7 +209,7 @@ void NFCReader::HandleStatus(const nfc::Status &status) {
             if (status.detail == nfc::kDetailNoTag) {
                 releasedUID_.clear();
                 // Between two steps of one read a tag can be briefly unseen.
-                if (!uid_.empty() && ++missing_ >= kMissingPolls) {
+                if (!uid_.empty() && ++missing_ >= kMissingRounds) {
                     if (verifying_) {
                         FinishWrite("The tag moved away before the write could be checked. Scan it again.");
                     } else {
@@ -215,12 +221,13 @@ void NFCReader::HandleStatus(const nfc::Status &status) {
                     uid_.clear();
                     step_ = Step::Header;
                 }
-                Schedule(kIdlePoll);
             } else {
                 Log("nfc.pollError", Format("detail=0x%02X", status.detail));
-                Restart(step_);
             }
+            // Either way this round is over; the reader is no longer looking.
+            Restart(step_);
         } else {
+            if (++emptyPolls_ >= kEmptyPolls) releasedUID_.clear();
             Schedule(kIdlePoll);
         }
         return;
@@ -262,7 +269,11 @@ void NFCReader::HandleStatus(const nfc::Status &status) {
 void NFCReader::HandleTag(const nfc::Status &status) {
     missing_ = 0;
     if (status.uid == releasedUID_) {
-        Schedule(kIdlePoll);
+        if (++heldPolls_ >= kHeldPolls) {
+            Restart(Step::Header);
+        } else {
+            Schedule(kIdlePoll);
+        }
         return;
     }
     releasedUID_.clear();
@@ -432,6 +443,13 @@ void NFCReader::Publish(bool partial) {
     e.message = partial ? "Read; some pages are protected" : "Read complete";
     if (event) event(e);
     ReleaseTag();
+}
+
+void NFCReader::AbandonWrite(const char *why) {
+    if (!writePending_) return;
+    // From here on the tag may already hold some or all of the new data.
+    const bool committed = pending_ == nfc::kCommitWrite || phase_ == Phase::Commit || verifying_;
+    FinishWrite(committed ? "Stopped before the write could be checked. Scan the tag again." : why);
 }
 
 void NFCReader::FinishWrite(const std::string &failure, uint8_t detail) {

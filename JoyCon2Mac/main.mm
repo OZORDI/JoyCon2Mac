@@ -743,13 +743,21 @@ static void applyControlCommand(NSDictionary *command) {
             return;
         }
         BOOL ok = [g_bleManager startNFCScanning];
-        emitDaemonEvent("nfc", ok ? "scan started" : "scan failed: right Joy-Con missing");
+        emitDaemonEvent("nfc", ok ? "scan started" : "scan waiting for the right Joy-Con");
     } else if ([cmd isEqualToString:@"writeNFC"]) {
         // {"cmd":"writeNFC","uid":"04…","data":"03…"} with data from page 4.
         const std::vector<uint8_t> uid = bytesFromHex(command[@"uid"]);
         const std::vector<uint8_t> data = bytesFromHex(command[@"data"]);
         const BOOL ok = !uid.empty() && !data.empty() && [g_bleManager writeNFCTag:uid userData:data];
-        emitDaemonEvent("nfc", ok ? "write waiting for tag" : "write failed: right Joy-Con missing");
+        if (ok) {
+            emitDaemonEvent("nfc", "write waiting for tag");
+        } else {
+            NFCReader::Event event;
+            event.kind = NFCReader::EventKind::WriteFailed;
+            event.uid = uid;
+            event.message = "The right Joy-Con is not connected.";
+            onJoyConNFCEvent(event);
+        }
     } else if ([cmd isEqualToString:@"cancelNFCWrite"]) {
         [g_bleManager cancelNFCWrite];
     } else if ([cmd isEqualToString:@"logNFC"]) {

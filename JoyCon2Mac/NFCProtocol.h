@@ -29,7 +29,7 @@ enum Subcommand : uint8_t {
 // Status byte 0. The values match the original Joy-Con's NFC states.
 enum State : uint8_t {
     kIdle = 0x00,
-    kPolling = 0x01,
+    kPolling = 0x01,  // ends in kError/kDetailNoTag after the poll timeout
     kReadDone = 0x04,
     kWriteDone = 0x05,
     kError = 0x07,
@@ -84,7 +84,8 @@ struct Chip {
     uint16_t userPages;     // from page 4
 };
 
-// NCI protocol numbers, plus NXP's private value for MIFARE Classic.
+// NCI protocol numbers. MIFARE Classic is not in the standard: the Joy-Con 2
+// reports 0x90 for it (seen on hardware), and NXP's own documents use 0x80.
 enum Protocol : uint8_t {
     kT1T = 0x01,
     kT2T = 0x02,
@@ -92,7 +93,8 @@ enum Protocol : uint8_t {
     kIsoDep = 0x04,
     kNfcDep = 0x05,
     kT5T = 0x06,
-    kMifareClassic = 0x80,
+    kMifareClassicNXP = 0x80,
+    kMifareClassic = 0x90,
 };
 
 const char *ProtocolName(uint8_t protocol);

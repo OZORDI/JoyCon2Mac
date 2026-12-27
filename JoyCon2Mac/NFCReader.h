@@ -68,6 +68,7 @@ private:
     void StepFailed(uint8_t detail, const char *why);
     void FinishBuffer();
     void Publish(bool partial);
+    void AbandonWrite(const char *why);
     void FinishWrite(const std::string &failure, uint8_t detail = 0);
     void ReleaseTag();
     Event MakeEvent(EventKind kind) const;
@@ -80,6 +81,8 @@ private:
     int polls_ = 0;
     int staleReads_ = 0;
     int missing_ = 0;
+    int emptyPolls_ = 0;
+    int heldPolls_ = 0;
 
     Bytes uid_;
     Bytes releasedUID_;  // already handled; ignored until it leaves the field

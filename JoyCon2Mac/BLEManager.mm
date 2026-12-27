@@ -121,6 +121,7 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     JoyConStatusCallback _statusCallback;
     JoyConTelemetryCallback _telemetryCallback;
     JoyConNFCCallback _nfcCallback;
+    BOOL _nfcWanted;  // scan whenever the right Joy-Con is ready
     NSMutableDictionary<NSString *, JoyConPeripheralContext *> *_contextsByPeripheralID;
     NSMutableDictionary<NSString *, NSNumber *> *_sideByPeripheralID;
     NSMutableDictionary<NSString *, NSNumber *> *_reconnectAttemptsByPeripheralID;
@@ -869,6 +870,7 @@ waitsForProtocolResponse:(BOOL)waitsForProtocolResponse
             [self emitStatus:"ready" message:"Device ready" forContext:context];
             [self releaseStartupSlotForContext:context];
             [self schedulePairingPersistenceForContext:context delay:1.25];
+            if (_nfcWanted && context.side == JoyConSide::Right) [self startNFCScanning];
         }
         return;
     }
@@ -1400,14 +1402,17 @@ waitsForProtocolResponse:NO
 }
 
 - (BOOL)startNFCScanning {
+    _nfcWanted = YES;
     JoyConPeripheralContext *context = [self nfcContext];
-    if (!context) return NO;
+    if (!context.isInitialized) return NO;
+    if (context->_nfc.active()) return YES;
     context->_nfc.Start();
     [self emitStatus:"nfcScanning" message:"NFC scanning active" forContext:context];
     return YES;
 }
 
 - (void)stopNFCScanning {
+    _nfcWanted = NO;
     JoyConPeripheralContext *context = [self contextForSide:JoyConSide::Right];
     if (!context || !context->_nfc.active()) return;
     context->_nfc.Stop();
@@ -1418,7 +1423,8 @@ waitsForProtocolResponse:NO
 
 - (BOOL)writeNFCTag:(const std::vector<uint8_t> &)uid userData:(const std::vector<uint8_t> &)userData {
     JoyConPeripheralContext *context = [self nfcContext];
-    if (!context) return NO;
+    if (!context.isInitialized) return NO;
+    _nfcWanted = YES;
     context->_nfc.Write(uid, userData);
     return YES;
 }

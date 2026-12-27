@@ -47,8 +47,8 @@ struct FakeJoyCon {
     std::function<void(uint8_t)> beforeReply;
 
     uint8_t state = 0, detail = 0;
-    Bytes buffer, staged;
-    int commits = 0, requests = 0;
+    Bytes buffer, staged, seenUID;
+    int commits = 0, polls = 0;
 
     FakeJoyCon() {
         reader.send = [this](uint8_t sub, uint8_t, const Bytes &p) { Handle(sub, p); };
@@ -64,23 +64,27 @@ struct FakeJoyCon {
     }
 
     void Handle(uint8_t sub, const Bytes &p) {
-        requests++;
         if (beforeReply) beforeReply(sub);
         switch (sub) {
-            case nfc::kStartPolling: state = nfc::kPolling; Reply(sub); break;
+            case nfc::kStartPolling: state = nfc::kPolling; polls = 0; Reply(sub); break;
             case nfc::kStopPolling: state = nfc::kIdle; Reply(sub); break;
             case nfc::kGetStatus: {
                 Bytes data(61, 0);
-                if (state == nfc::kPolling || state == nfc::kTagPresent) {
-                    state = tag.empty() ? nfc::kError : nfc::kTagPresent;
-                    detail = tag.empty() ? nfc::kDetailNoTag : 0;
-                } else if (state == nfc::kError && detail == nfc::kDetailNoTag && !tag.empty()) {
-                    state = nfc::kTagPresent;
+                // As on hardware: polling runs out and stays that way, and a
+                // tag that was found stays in the status after it has left.
+                if (state == nfc::kPolling) {
                     detail = 0;
+                    if (!tag.empty()) {
+                        state = nfc::kTagPresent;
+                        seenUID = UIDOf(tag);
+                    } else if (++polls >= 5) {
+                        state = nfc::kError;
+                        detail = nfc::kDetailNoTag;
+                    }
                 }
                 data[0] = state; data[1] = detail;
                 if (state == nfc::kTagPresent) {
-                    const Bytes uid = UIDOf(tag);
+                    const Bytes uid = seenUID;
                     data[4] = 1; data[5] = 1; data[6] = protocol; data[8] = 7;
                     std::copy(uid.begin(), uid.end(), data.begin() + 9);
                 }
@@ -206,6 +210,8 @@ void TestReadsAgainOnlyAfterRemoval() {
     joycon.tag = MakeTag(0x12, 45, 0x81);  // swapped without a gap
     joycon.Run(200);
     CHECK(joycon.Count(Kind::Read) == 3 && joycon.Count(Kind::Failed) == 0);
+    joycon.Run(400);  // left lying on the stick
+    CHECK(joycon.Count(Kind::Read) == 3);
     joycon.reader.Stop();
     joycon.Run(20);
     CHECK(!joycon.reader.active());
@@ -240,6 +246,23 @@ void TestFallbacks() {
     felica.reader.Start();
     felica.Run(200);
     CHECK(felica.Count(Kind::Identified) == 1 && felica.Count(Kind::Read) == 0);
+
+    // The status a Joy-Con 2 (R) gave for a MIFARE Classic card, UID changed.
+    NFCReader reader;
+    std::vector<NFCReader::Event> events;
+    int reads = 0;
+    reader.event = [&](const NFCReader::Event &e) { events.push_back(e); };
+    reader.send = [&](uint8_t sub, uint8_t, const Bytes &) { reads += sub == nfc::kReadTag; };
+    reader.Start();
+    const Bytes started{0x01, 0x01, 0x00, 0x03, 0x10, 0x78, 0x00, 0x00};
+    reader.OnResponse(started.data(), started.size());
+    reader.OnTimer();
+    Bytes classic{0x01, 0x01, 0x00, 0x05, 0x10, 0x78, 0x00, 0x00,
+                  0x09, 0x00, 0x00, 0x00, 0x01, 0x01, 0x90, 0x00, 0x04, 0x11, 0x22, 0x33, 0x44};
+    classic.resize(69, 0);
+    reader.OnResponse(classic.data(), classic.size());
+    CHECK(events.size() == 2 && events[1].kind == Kind::Identified && reads == 0);
+    CHECK(events[1].chip == "MIFARE Classic" && events[1].uid == (Bytes{0x11, 0x22, 0x33, 0x44}));
 }
 
 void TestLostRepliesRecover() {
@@ -319,6 +342,15 @@ void TestWriteNeverTouchesTheWrongTag() {
     cancelled.tag = good;
     cancelled.Run(300);
     CHECK(cancelled.commits == 0 && cancelled.Count(Kind::WriteFailed) == 1);
+
+    // Stopping once the write has been sent must not call it cancelled.
+    FakeJoyCon stopped;
+    stopped.tag = good;
+    stopped.reader.Write(UIDOf(good), user);
+    for (int i = 0; i < 400 && stopped.commits == 0; i++) stopped.Run(1);
+    CHECK(stopped.commits == 1);
+    stopped.reader.Stop();
+    CHECK(stopped.Last(Kind::WriteFailed).message.find("Scan the tag again") != std::string::npos);
 
     // Pulled away at the moment of the write.
     FakeJoyCon pulled;

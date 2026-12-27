@@ -37,6 +37,7 @@ const char *ProtocolName(uint8_t protocol) {
         case kIsoDep: return "ISO 14443-4 (payment, transit or ID card)";
         case kNfcDep: return "NFC peer device";
         case kT5T: return "Type 5 (ISO 15693)";
+        case kMifareClassicNXP:
         case kMifareClassic: return "MIFARE Classic";
         default: return "Unknown";
     }
