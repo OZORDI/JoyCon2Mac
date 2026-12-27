@@ -72,6 +72,28 @@ identified three cards presented one after another, one of them twice. [hw]
 after the UID was zero. [hw] The SAK and ATS that would tell a DESFire transit
 card from a bank card are missing, so the app shows only the kind of card.
 
+### Telling transit, bank and ID cards apart
+
+The Joy-Con cannot do this with the commands known today.
+
+- With an NXP transit card on the stick, `06` for any tag type failed with
+  `07 47`, and `15` was refused. [hw] The card was not visible for the `06` tests
+  with tag type `01` and polling mode 1, so those say nothing about it.
+- NXP advises against identifying a card type from ATQA, SAK or ATS, even on
+  readers that report them ([AN10833](https://www.nxp.jp/docs/en/application-note/AN10833.pdf)). [doc]
+  The first UID byte names only the chip maker.
+- The reliable way is to ask the card. That needs a reader that can exchange
+  ISO 14443-4 messages (APDUs):
+
+| Card | Question | Proof |
+|-|-|-|
+| Bank | SELECT `2PAY.SYS.DDF01` | a payment directory listing its apps |
+| Passport | SELECT `A0000002471001` | status `9000` |
+| DESFire transit | GetVersion, then list application IDs | an ID known to belong to a transit system |
+
+[Metrodroid](https://github.com/metrodroid/metrodroid) identifies transit cards
+this way. No source we found sends an APDU through either generation of Joy-Con.
+
 ## Reading (`06`)
 
 `<timeout u16 LE = 2000 ms> <UID, 7 bytes> <tag type> <range count> <4 × (first page, last page)>`
