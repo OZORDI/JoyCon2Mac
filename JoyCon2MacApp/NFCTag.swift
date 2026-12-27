@@ -79,7 +79,7 @@ struct NFCTag: Identifiable, Equatable {
         case 0x01: return "Topaz tag"
         case 0x02: return "NTAG or Ultralight tag"
         case 0x03: return "FeliCa card"
-        case 0x04: return "Smart card"
+        case 0x04: return hasRandomUID ? "Phone, bank or ID card" : "Transit, bank or ID card"
         case 0x05: return "NFC device"
         case 0x06: return "ISO 15693 tag"
         case 0x80, 0x90: return "MIFARE Classic card"
@@ -103,7 +103,11 @@ struct NFCTag: Identifiable, Equatable {
     /// Where such a card is usually found, for those that are only identified.
     var usualUse: String? {
         switch protocolCode {
-        case 0x04: return "Bank cards, transit cards, passports and phones use this kind."
+        case 0x04:
+            // The reader leaves out the SAK and ATS that would name the chip.
+            return manufacturer == "NXP"
+                ? "Transit and access cards with an NXP chip are often MIFARE DESFire, but the Joy-Con does not report enough to be sure. Add a name to tell it apart."
+                : "The Joy-Con does not report enough to say which. Add a name to tell it apart."
         case 0x80, 0x90: return "Door, hotel and older transit cards often use this kind. Its memory is protected with keys."
         case 0x03: return "Transit cards in Japan use this kind."
         default: return nil

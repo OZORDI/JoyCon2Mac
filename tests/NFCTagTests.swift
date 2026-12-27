@@ -80,7 +80,9 @@ struct NFCTagTests {
         check(card.formattedUID == "11:22:33:44" && card.manufacturer == nil && !card.hasRandomUID, "4-byte UID")
         check(card.records.isEmpty && card.pageDump.isEmpty && card.writeBlockedReason != nil, "no memory")
         let phone = NFCTag(uid: "08A1B2C3", protocolCode: 4, chip: "", state: .identified, message: "")
-        check(phone.hasRandomUID, "random UID")
+        check(phone.hasRandomUID && phone.typeName == "Phone, bank or ID card", "random UID")
+        let transit = NFCTag(uid: "04112233445566", protocolCode: 4, chip: "", state: .identified, message: "")
+        check(transit.typeName == "Transit, bank or ID card" && transit.usualUse!.contains("DESFire"), "NXP smart card")
         check(tag(data: []).manufacturer == "NXP", "manufacturer")
 
         check(NDEF.normalizedLink(" example.com/x ") == "https://example.com/x", "adds https")

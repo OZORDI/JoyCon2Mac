@@ -65,7 +65,12 @@ was detected with polling mode 0 and mode 1 alike. [hw]
 
 **Polling expires.** With nothing on the stick, the state is 1 for about 1.1
 seconds and then becomes `07 41`. [hw] It stays there until polling is stopped
-and started again [inf], so `NFCReader` restarts it each round.
+and started again [inf], so `NFCReader` restarts it each round. One scan then
+identified three cards presented one after another, one of them twice. [hw]
+
+**The chip is not named.** For ISO 14443-4 and MIFARE Classic cards every byte
+after the UID was zero. [hw] The SAK and ATS that would tell a DESFire transit
+card from a bank card are missing, so the app shows only the kind of card.
 
 ## Reading (`06`)
 
