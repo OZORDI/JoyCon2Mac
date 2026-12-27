@@ -211,6 +211,8 @@ static void flushJSONQueue() {
 // One line per input packet: monotonic nanoseconds, side, full packet hex.
 // The file is fully buffered and only touched while a capture is running.
 static FILE *g_captureFile = nullptr;
+// NFC exchanges, for protocol work. Written while the logNFC command has it open.
+static FILE *g_nfcLogFile = nullptr;
 static uint64_t g_captureEndNanos = 0;
 
 static void capturePacketIfActive(const std::vector<uint8_t>& buffer, JoyConSide side) {
@@ -282,6 +284,11 @@ void onJoyConStatus(JoyConSide side, const char *status, const char *message, co
 }
 
 void onJoyConTelemetry(JoyConSide side, const char *phase, const char *detail, const char *name) {
+    if (g_nfcLogFile && (strncmp(phase, "nfc.", 4) == 0
+                         || (strcmp(phase, "command.write") == 0 && strstr(detail, "label=nfc")))) {
+        fprintf(g_nfcLogFile, "%.3f %s %s\n",
+                clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e9, phase, detail);
+    }
     if (!g_emitJSON) {
         return;
     }
@@ -306,50 +313,54 @@ static std::string hexCompact(const std::vector<uint8_t>& bytes) {
     return out.str();
 }
 
-static const char *nfcTypeName(uint8_t tagType) {
-    switch (tagType) {
-        case 0x01: return "ISO14443A";
-        case 0x02: return "NTAG/Amiibo";
-        case 0x03: return "MIFARE";
-        case 0x04: return "NFC Tag";
-        default: return "Vendor";
+static std::vector<uint8_t> bytesFromHex(id value) {
+    std::vector<uint8_t> out;
+    if (![value isKindOfClass:[NSString class]] || [value length] % 2 != 0) return out;
+    const char *text = [value UTF8String];
+    for (; text[0] && text[1]; text += 2) {
+        if (!isxdigit((unsigned char)text[0]) || !isxdigit((unsigned char)text[1])) return {};
+        const char pair[] = {text[0], text[1], 0};
+        out.push_back((uint8_t)strtol(pair, nullptr, 16));
     }
+    return out;
 }
 
-void onJoyConNFCTag(uint8_t status,
-                    uint8_t tagType,
-                    const std::vector<uint8_t>& tagId,
-                    const std::vector<uint8_t>& payload) {
-    if (g_driverClient) {
+static const char *nfcKindName(NFCReader::EventKind kind) {
+    switch (kind) {
+        case NFCReader::EventKind::Detected: return "detected";
+        case NFCReader::EventKind::Read: return "read";
+        case NFCReader::EventKind::Failed: return "failed";
+        case NFCReader::EventKind::Identified: return "identified";
+        case NFCReader::EventKind::Written: return "written";
+        case NFCReader::EventKind::WriteFailed: return "writeFailed";
+    }
+    return "";
+}
+
+void onJoyConNFCEvent(const NFCReader::Event &event) {
+    using Kind = NFCReader::EventKind;
+    if (g_driverClient && event.kind != Kind::Written && event.kind != Kind::WriteFailed) {
+        // Status 0 = reading, 1 = done, 2 = could not be read.
         JoyConNFCReportData report = {};
-        report.status = status;
-        size_t tagCopyLength = std::min<size_t>(tagId.size(), sizeof(report.tagId));
-        size_t payloadCopyLength = std::min<size_t>(payload.size(), sizeof(report.payload));
-        if (tagCopyLength > 0) {
-            memcpy(report.tagId, tagId.data(), tagCopyLength);
-        }
-        if (payloadCopyLength > 0) {
-            memcpy(report.payload, payload.data(), payloadCopyLength);
-        }
+        report.status = event.kind == Kind::Detected ? 0 : event.kind == Kind::Read ? 1 : 2;
+        std::copy_n(event.uid.begin(), std::min(event.uid.size(), sizeof(report.tagId)), report.tagId);
+        std::copy_n(event.memory.begin(), std::min(event.memory.size(), sizeof(report.payload)), report.payload);
         [g_driverClient postNFCReport:report];
     }
 
     if (!g_emitJSON) {
         return;
     }
-
-    std::string uidHex = hexCompact(tagId);
-    std::string payloadHex = hexCompact(payload);
-    std::string line = std::string("{")
-        + "\"event\":\"nfc\","
-        + "\"side\":\"right\","
-        + "\"status\":" + std::to_string(status) + ","
-        + "\"type\":\"" + jsonEscape(nfcTypeName(tagType)) + "\","
-        + "\"typeCode\":" + std::to_string(static_cast<unsigned>(tagType)) + ","
-        + "\"uid\":\"" + uidHex + "\","
-        + "\"payload\":\"" + payloadHex + "\""
-        + "}";
-    emitJSONLine(line);
+    emitJSONLine(std::string("{\"event\":\"nfc\",\"side\":\"right\",")
+        + "\"kind\":\"" + nfcKindName(event.kind) + "\","
+        + "\"protocol\":" + std::to_string(event.protocol) + ","
+        + "\"detail\":" + std::to_string(event.detail) + ","
+        + "\"partial\":" + (event.partial ? "true" : "false") + ","
+        + "\"chip\":\"" + jsonEscape(event.chip.c_str()) + "\","
+        + "\"message\":\"" + jsonEscape(event.message.c_str()) + "\","
+        + "\"uid\":\"" + hexCompact(event.uid) + "\","
+        + "\"signature\":\"" + hexCompact(event.signature) + "\","
+        + "\"memory\":\"" + hexCompact(event.memory) + "\"}");
 }
 
 void emitDaemonEvent(const char *status, const char *detail) {
@@ -733,13 +744,30 @@ static void applyControlCommand(NSDictionary *command) {
         }
         BOOL ok = [g_bleManager startNFCScanning];
         emitDaemonEvent("nfc", ok ? "scan started" : "scan failed: right Joy-Con missing");
-    } else if ([cmd isEqualToString:@"probeNFC"]) {
-        if (!g_bleManager) {
-            emitDaemonEvent("nfc", "probe failed: BLE manager missing");
-            return;
-        }
-        BOOL ok = [g_bleManager runNFCProtocolProbe];
-        emitDaemonEvent("nfc", ok ? "probe started" : "probe failed: right Joy-Con missing");
+    } else if ([cmd isEqualToString:@"writeNFC"]) {
+        // {"cmd":"writeNFC","uid":"04…","data":"03…"} with data from page 4.
+        const std::vector<uint8_t> uid = bytesFromHex(command[@"uid"]);
+        const std::vector<uint8_t> data = bytesFromHex(command[@"data"]);
+        const BOOL ok = !uid.empty() && !data.empty() && [g_bleManager writeNFCTag:uid userData:data];
+        emitDaemonEvent("nfc", ok ? "write waiting for tag" : "write failed: right Joy-Con missing");
+    } else if ([cmd isEqualToString:@"cancelNFCWrite"]) {
+        [g_bleManager cancelNFCWrite];
+    } else if ([cmd isEqualToString:@"logNFC"]) {
+        // {"cmd":"logNFC","path":"/abs/file"}; without a path the log closes.
+        NSString *path = command[@"path"];
+        if (g_nfcLogFile) { fclose(g_nfcLogFile); g_nfcLogFile = nullptr; }
+        if (![path isKindOfClass:[NSString class]] || !path.isAbsolutePath) return;
+        g_nfcLogFile = fopen(path.fileSystemRepresentation, "w");
+        if (g_nfcLogFile) setvbuf(g_nfcLogFile, nullptr, _IOLBF, 0);
+    } else if ([cmd isEqualToString:@"nfcDiagnostic"]) {
+        // {"cmd":"nfcDiagnostic","subcommand":5,"marker":0,"payload":""}
+        NSNumber *subcommand = command[@"subcommand"];
+        NSNumber *marker = command[@"marker"];
+        if (![subcommand isKindOfClass:[NSNumber class]]) return;
+        const BOOL ok = [g_bleManager sendNFCDiagnostic:subcommand.unsignedCharValue
+                                                 marker:[marker isKindOfClass:[NSNumber class]] ? marker.unsignedCharValue : 0
+                                                payload:bytesFromHex(command[@"payload"])];
+        if (!ok) emitDaemonEvent("nfc", "diagnostic refused");
     } else if ([cmd isEqualToString:@"stopNFC"]) {
         if (g_bleManager) {
             [g_bleManager stopNFCScanning];
@@ -1613,7 +1641,7 @@ int main(int argc, const char * argv[]) {
         [bleManager setDataCallback:onJoyConData];
         [bleManager setStatusCallback:onJoyConStatus];
         [bleManager setTelemetryCallback:onJoyConTelemetry];
-        [bleManager setNFCCallback:onJoyConNFCTag];
+        [bleManager setNFCCallback:onJoyConNFCEvent];
         startRumblePolling();
         installShutdownHandler(SIGTERM);
         installShutdownHandler(SIGINT);

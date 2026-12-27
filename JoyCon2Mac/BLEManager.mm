@@ -11,22 +11,10 @@ static NSString *const UUID_INPUT = @"ab7de9be-89fe-49ad-828f-118f09df7fd2";
 static NSString *const UUID_COMMAND = @"649d4ac9-8eb7-4e6c-af44-1ea54fe5f005";
 static NSString *const UUID_RESPONSE = @"c765a961-d9d8-4d36-a20a-5315b111836a";
 
-typedef NS_ENUM(NSInteger, JoyConNFCPhase) {
-    JoyConNFCPhaseIdle = 0,
-    JoyConNFCPhaseEnteringScan,
-    JoyConNFCPhaseWaitingForTag,
-    JoyConNFCPhaseStartingRead,
-    JoyConNFCPhaseWaitingForReadReady,
-    JoyConNFCPhaseReadingBuffer,
-    JoyConNFCPhaseWaitingForRemoval,
-    JoyConNFCPhaseError,
-};
-
-static const NSUInteger kJoyConNFCReadPayloadLength = 622;
-static const NSUInteger kJoyConNFCReadMetadataLength = 63;
-static const NSUInteger kJoyConNFCRawTagLength = 540;
-
-@interface JoyConPeripheralContext : NSObject
+@interface JoyConPeripheralContext : NSObject {
+@public
+    NFCReader _nfc;
+}
 @property (nonatomic, strong) CBPeripheral *peripheral;
 @property (nonatomic, strong) CBCharacteristic *inputCharacteristic;
 @property (nonatomic, strong) CBCharacteristic *commandCharacteristic;
@@ -60,18 +48,7 @@ static const NSUInteger kJoyConNFCRawTagLength = 540;
 @property (nonatomic, assign) uint8_t vibrationCounter;
 @property (nonatomic, assign) uint8_t lastRumbleAmplitude;
 @property (nonatomic, assign) BOOL hasLastRumbleAmplitude;
-@property (nonatomic, assign) BOOL nfcScanning;
 @property (nonatomic, strong) NSTimer *nfcPollTimer;
-@property (nonatomic, assign) uint8_t nfcOutputCounter;
-@property (nonatomic, assign) NSUInteger nfcFrameCount;
-@property (nonatomic, copy) NSString *lastNFCUID;
-@property (nonatomic, assign) JoyConNFCPhase nfcPhase;
-@property (nonatomic, strong) NSMutableData *nfcReadBuffer;
-@property (nonatomic, strong) NSData *nfcTagID;
-@property (nonatomic, assign) uint8_t nfcTagType;
-@property (nonatomic, assign) NSUInteger nfcRequestedOffset;
-@property (nonatomic, assign) NSUInteger nfcStatusPollCount;
-@property (nonatomic, assign) BOOL nfcRequireRemoval;
 @end
 
 @implementation JoyConPeripheralContext
@@ -82,8 +59,6 @@ static const NSUInteger kJoyConNFCRawTagLength = 540;
         _commandLabels = [NSMutableArray array];
         _commandWaitsForProtocolResponse = [NSMutableArray array];
         _imuAllZeroLastSeen = YES;
-        _nfcPhase = JoyConNFCPhaseIdle;
-        _nfcReadBuffer = [NSMutableData data];
     }
     return self;
 }
@@ -117,17 +92,6 @@ static void FillJoyConVibrationMotorBlock(uint8_t *block, uint8_t counter, uint1
     for (size_t i = 0; i < 5; i++) {
         block[i + 1] = static_cast<uint8_t>((packed >> (8 * i)) & 0xFF);
     }
-}
-
-static uint8_t JoyConMcuCRC8(const uint8_t *bytes, size_t length) {
-    uint8_t crc = 0;
-    for (size_t i = 0; i < length; i++) {
-        crc ^= bytes[i];
-        for (int bit = 0; bit < 8; bit++) {
-            crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
-        }
-    }
-    return crc;
 }
 
 // Seconds the machine has been awake. Does not advance during system sleep,
@@ -339,7 +303,11 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
         context.responseTimer = nil;
         [context.nfcPollTimer invalidate];
         context.nfcPollTimer = nil;
-        context.nfcScanning = NO;
+        if (context->_nfc.active()) {
+            // The link is gone, so there is nobody to send a stop to.
+            context->_nfc.send = nullptr;
+            context->_nfc.Stop();
+        }
         context.commandInFlight = NO;
         context.waitingForResponse = NO;
         [context.commandQueue removeAllObjects];
@@ -744,21 +712,6 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     return nil;
 }
 
-- (NSString *)compactHexForBytes:(const uint8_t *)bytes length:(NSUInteger)length {
-    if (!bytes || length == 0) {
-        return @"";
-    }
-    NSMutableString *hex = [NSMutableString stringWithCapacity:length * 2];
-    for (NSUInteger i = 0; i < length; i++) {
-        [hex appendFormat:@"%02X", bytes[i]];
-    }
-    return hex;
-}
-
-- (NSString *)compactHexForVector:(const std::vector<uint8_t>&)bytes {
-    return [self compactHexForBytes:bytes.data() length:bytes.size()];
-}
-
 - (void)queueInitializationForContext:(JoyConPeripheralContext *)context reason:(NSString *)reason {
     NSString *peripheralID = [self keyForContext:context];
     if (!peripheralID) {
@@ -1008,13 +961,16 @@ waitsForProtocolResponse:(BOOL)waitsForProtocolResponse
 }
 
 - (void)completeQueuedCommandForContext:(JoyConPeripheralContext *)context {
+    // Startup commands need a gap. A tag read is a dozen round trips, and the
+    // tag has to be held still for all of them.
+    const double gap = context.currentCommandID == nfc::kCommand ? 0.0 : 0.05;
     context.waitingForResponse = NO;
     context.commandInFlight = NO;
     context.currentCommandID = 0;
     [context.responseTimer invalidate];
     context.responseTimer = nil;
     [self emitTelemetry:"command.complete" detail:@"command completed" forContext:context];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gap * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [self sendNextQueuedCommandForContext:context];
     });
@@ -1353,44 +1309,6 @@ waitsForProtocolResponse:NO
     return data;
 }
 
-- (NSData *)legacySubcommandReport:(uint8_t)subcommand
-                            payload:(const uint8_t *)payload
-                             length:(NSUInteger)payloadLength
-                          forContext:(JoyConPeripheralContext *)context {
-    uint8_t report[49] = {};
-    report[0] = 0x01;
-    report[1] = context.nfcOutputCounter & 0x0F;
-    context.nfcOutputCounter = (context.nfcOutputCounter + 1) & 0x0F;
-    report[10] = subcommand;
-
-    NSUInteger copyLength = std::min<NSUInteger>(payloadLength, 37);
-    if (payload && copyLength > 0) {
-        memcpy(&report[11], payload, copyLength);
-    }
-
-    if (subcommand == 0x21) {
-        report[48] = JoyConMcuCRC8(&report[12], 36);
-    }
-    return [NSData dataWithBytes:report length:sizeof(report)];
-}
-
-- (NSData *)legacyMcuReportWithFrame:(const uint8_t *)frame
-                               length:(NSUInteger)frameLength
-                            forContext:(JoyConPeripheralContext *)context {
-    uint8_t report[49] = {};
-    report[0] = 0x11;
-    report[1] = context.nfcOutputCounter & 0x0F;
-    context.nfcOutputCounter = (context.nfcOutputCounter + 1) & 0x0F;
-
-    NSUInteger copyLength = std::min<NSUInteger>(frameLength, 37);
-    if (frame && copyLength > 0) {
-        memcpy(&report[10], frame, copyLength);
-    }
-    report[47] = JoyConMcuCRC8(&report[11], 36);
-    report[48] = 0xFF;
-    return [NSData dataWithBytes:report length:sizeof(report)];
-}
-
 - (NSData *)switch2Command:(uint8_t)command
                     marker:(uint8_t)marker
                 subcommand:(uint8_t)subcommand
@@ -1424,637 +1342,102 @@ waitsForProtocolResponse:NO
                          length:payloadLength];
 }
 
-- (void)enqueueSwitch2NFCSubcommand:(uint8_t)subcommand
-                             payload:(const uint8_t *)payload
-                              length:(NSUInteger)payloadLength
-                               label:(NSString *)label
-                           forContext:(JoyConPeripheralContext *)context {
-    NSData *command = [self switch2Command:0x01
-                                subcommand:subcommand
-                                   payload:payload
-                                    length:payloadLength];
-    [self enqueueCommand:command
-                   label:label
- waitsForProtocolResponse:YES
-               toContext:context];
-}
+#pragma mark - NFC
 
-- (void)enqueueSwitch2NFCSubcommand:(uint8_t)subcommand
-                              marker:(uint8_t)marker
-                             payload:(const uint8_t *)payload
-                              length:(NSUInteger)payloadLength
-                               label:(NSString *)label
-                           forContext:(JoyConPeripheralContext *)context {
-    NSData *command = [self switch2Command:0x01
-                                    marker:marker
-                                subcommand:subcommand
-                                   payload:payload
-                                    length:payloadLength];
-    [self enqueueCommand:command
-                   label:label
- waitsForProtocolResponse:YES
-               toContext:context];
-}
-
-- (void)enqueueLegacySubcommand:(uint8_t)subcommand
-                        payload:(const uint8_t *)payload
-                         length:(NSUInteger)payloadLength
-                          label:(NSString *)label
-                      forContext:(JoyConPeripheralContext *)context {
-    NSData *report = [self legacySubcommandReport:subcommand
-                                          payload:payload
-                                           length:payloadLength
-                                       forContext:context];
-    [self enqueueCommand:report
-                   label:label
-waitsForProtocolResponse:NO
-               toContext:context];
-}
-
-- (void)enqueueLegacyMcuFrame:(const uint8_t *)frame
-                       length:(NSUInteger)frameLength
-                        label:(NSString *)label
-                    forContext:(JoyConPeripheralContext *)context {
-    NSData *report = [self legacyMcuReportWithFrame:frame
-                                             length:frameLength
-                                         forContext:context];
-    [self enqueueCommand:report
-                   label:label
-waitsForProtocolResponse:NO
-               toContext:context];
-}
-
-- (void)resetNFCReadStateForContext:(JoyConPeripheralContext *)context {
-    context.nfcRequestedOffset = 0;
-    context.nfcStatusPollCount = 0;
-    [context.nfcReadBuffer setLength:0];
-    context.nfcTagID = nil;
-    context.nfcTagType = 0;
-}
-
-- (void)enqueueNFCEnterScanForContext:(JoyConPeripheralContext *)context {
-    if (!context.nfcScanning) {
-        return;
-    }
-    static const uint8_t setupPayload[] = {0x00, 0xe8, 0x03, 0x2c, 0x01};
-    context.nfcPhase = JoyConNFCPhaseEnteringScan;
-    [self enqueueSwitch2NFCSubcommand:0x03
-                                marker:0x00
-                               payload:setupPayload
-                                length:sizeof(setupPayload)
-                                 label:@"nfc enter scan"
-                             forContext:context];
-}
-
-- (void)enqueueNFCStatusForContext:(JoyConPeripheralContext *)context {
-    if (!context.nfcScanning || context.commandInFlight) {
-        return;
-    }
-    context.nfcStatusPollCount += 1;
-    [self enqueueSwitch2NFCSubcommand:0x05
-                                marker:0x00
-                               payload:nil
-                                length:0
-                                 label:@"nfc get status"
-                             forContext:context];
-}
-
-- (void)scheduleNFCStatusForContext:(JoyConPeripheralContext *)context delay:(NSTimeInterval)delay {
-    [context.nfcPollTimer invalidate];
-    if (!context.nfcScanning) {
-        context.nfcPollTimer = nil;
-        return;
-    }
+- (void)prepareNFCReaderForContext:(JoyConPeripheralContext *)context {
+    if (context->_nfc.send) return;
     __weak typeof(self) weakSelf = self;
     __weak JoyConPeripheralContext *weakContext = context;
-    context.nfcPollTimer = [NSTimer scheduledTimerWithTimeInterval:delay
-                                                           repeats:NO
-                                                             block:^(NSTimer * _Nonnull timer) {
-        (void)timer;
-        typeof(self) strongSelf = weakSelf;
-        JoyConPeripheralContext *strongContext = weakContext;
-        if (!strongSelf || !strongContext || !strongContext.nfcScanning) {
-            return;
-        }
-        strongContext.nfcPollTimer = nil;
-        [strongSelf enqueueNFCStatusForContext:strongContext];
-    }];
-}
 
-- (void)enqueueNFCReadOperationForContext:(JoyConPeripheralContext *)context {
-    static const uint8_t readDescriptor[] = {
-        0xd0, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x01, 0x03, 0x00, 0x3b, 0x3c, 0x77, 0x78,
-        0x86, 0x00, 0x00
+    context->_nfc.send = [weakSelf, weakContext](uint8_t subcommand, uint8_t marker,
+                                                 const std::vector<uint8_t> &payload) {
+        JoyConPeripheralContext *target = weakContext;
+        if (target) [weakSelf sendNFCSubcommand:subcommand marker:marker payload:payload toContext:target];
     };
-    context.nfcPhase = JoyConNFCPhaseStartingRead;
-    [context.nfcReadBuffer setLength:0];
-    context.nfcRequestedOffset = 0;
-    [self enqueueSwitch2NFCSubcommand:0x06
-                                marker:0x00
-                               payload:readDescriptor
-                                length:sizeof(readDescriptor)
-                                 label:@"nfc begin Amiibo read"
-                             forContext:context];
-}
-
-- (void)enqueueNFCReadBufferForContext:(JoyConPeripheralContext *)context {
-    if (!context.nfcScanning || context.nfcReadBuffer.length >= kJoyConNFCReadPayloadLength) {
-        return;
-    }
-    uint16_t offset = (uint16_t)context.nfcReadBuffer.length;
-    uint8_t payload[] = {
-        (uint8_t)(offset & 0xff),
-        (uint8_t)((offset >> 8) & 0xff)
+    context->_nfc.wake = [weakSelf, weakContext](double seconds) {
+        JoyConPeripheralContext *target = weakContext;
+        [target.nfcPollTimer invalidate];
+        target.nfcPollTimer = [NSTimer scheduledTimerWithTimeInterval:seconds
+                                                              repeats:NO
+                                                                block:^(NSTimer *timer) {
+            JoyConPeripheralContext *strongTarget = weakContext;
+            if (strongTarget && weakSelf) strongTarget->_nfc.OnTimer();
+        }];
     };
-    context.nfcRequestedOffset = offset;
-    context.nfcPhase = JoyConNFCPhaseReadingBuffer;
-    [self enqueueSwitch2NFCSubcommand:0x15
-                                marker:0x01
-                               payload:payload
-                                length:sizeof(payload)
-                                 label:[NSString stringWithFormat:@"nfc read buffer offset=%u", (unsigned)offset]
-                             forContext:context];
+    context->_nfc.event = [weakSelf](const NFCReader::Event &event) {
+        BLEManager *manager = weakSelf;
+        if (manager && manager->_nfcCallback) manager->_nfcCallback(event);
+    };
+    context->_nfc.log = [weakSelf, weakContext](const char *phase, const std::string &detail) {
+        JoyConPeripheralContext *target = weakContext;
+        if (target) [weakSelf emitTelemetry:phase detail:@(detail.c_str()) forContext:target];
+    };
 }
 
-- (void)leaveNFCTransactionForContext:(JoyConPeripheralContext *)context requireRemoval:(BOOL)requireRemoval {
-    if (!context.nfcScanning) {
-        return;
-    }
-    context.nfcRequireRemoval = requireRemoval;
-    context.nfcPhase = JoyConNFCPhaseWaitingForRemoval;
-    [self enqueueSwitch2NFCSubcommand:0x04
-                                marker:0x00
-                               payload:nil
-                                length:0
-                                 label:@"nfc leave scan"
-                             forContext:context];
+- (void)sendNFCSubcommand:(uint8_t)subcommand
+                   marker:(uint8_t)marker
+                  payload:(const std::vector<uint8_t> &)payload
+                toContext:(JoyConPeripheralContext *)context {
+    [self enqueueCommand:[self switch2Command:nfc::kCommand
+                                       marker:marker
+                                   subcommand:subcommand
+                                      payload:payload.data()
+                                       length:payload.size()]
+                   label:[NSString stringWithFormat:@"nfc 0x%02X", subcommand]
+ waitsForProtocolResponse:YES
+               toContext:context];
 }
 
-- (void)emitNFCTagStatus:(uint8_t)status
-                  detail:(uint8_t)detail
-              forContext:(JoyConPeripheralContext *)context {
-    if (!_nfcCallback || !context.nfcTagID) {
-        return;
+- (JoyConPeripheralContext *)nfcContext {
+    JoyConPeripheralContext *context = [self contextForSide:JoyConSide::Right];
+    if (!context) {
+        [self emitTelemetry:"nfc.unavailable" detail:@"right Joy-Con is not connected"
+                       side:JoyConSide::Right name:nil];
+        return nil;
     }
-    const uint8_t *uidBytes = (const uint8_t *)context.nfcTagID.bytes;
-    std::vector<uint8_t> tagId(uidBytes, uidBytes + context.nfcTagID.length);
-    std::vector<uint8_t> payload = {status, detail};
-    _nfcCallback(2, context.nfcTagType, tagId, payload);
-}
-
-- (BOOL)validateAndPublishNFCReadForContext:(JoyConPeripheralContext *)context {
-    if (context.nfcReadBuffer.length != kJoyConNFCReadPayloadLength || !context.nfcTagID) {
-        return NO;
-    }
-
-    const uint8_t *payload = (const uint8_t *)context.nfcReadBuffer.bytes;
-    BOOL validEnvelope = payload[0] == 0x01 && payload[1] == 0x58 && payload[2] == 0x02;
-    const uint8_t *raw = payload + kJoyConNFCReadMetadataLength;
-    uint8_t bcc0 = (uint8_t)(0x88 ^ raw[0] ^ raw[1] ^ raw[2]);
-    uint8_t bcc1 = (uint8_t)(raw[4] ^ raw[5] ^ raw[6] ^ raw[7]);
-    BOOL validTag = raw[3] == bcc0 && raw[8] == bcc1 &&
-                    raw[12] == 0xe1 && raw[14] == 0x3e;
-
-    uint8_t rawUID[] = {raw[0], raw[1], raw[2], raw[4], raw[5], raw[6], raw[7]};
-    BOOL uidMatches = context.nfcTagID.length == sizeof(rawUID) &&
-                      memcmp(context.nfcTagID.bytes, rawUID, sizeof(rawUID)) == 0;
-    if (!validEnvelope || !validTag || !uidMatches) {
-        [self emitTelemetry:"nfc.readInvalid"
-                     detail:[NSString stringWithFormat:@"envelope=%d tag=%d uid=%d bytes=%lu",
-                             validEnvelope, validTag, uidMatches,
-                             (unsigned long)context.nfcReadBuffer.length]
-                 forContext:context];
-        [self emitNFCTagStatus:0x07 detail:0x48 forContext:context];
-        return NO;
-    }
-
-    std::vector<uint8_t> tagId(rawUID, rawUID + sizeof(rawUID));
-    std::vector<uint8_t> rawTag(raw, raw + kJoyConNFCRawTagLength);
-    [self emitTelemetry:"nfc.readComplete"
-                 detail:[NSString stringWithFormat:@"uid=%@ rawBytes=%lu transferBytes=%lu",
-                         context.lastNFCUID ?: @"",
-                         (unsigned long)rawTag.size(),
-                         (unsigned long)context.nfcReadBuffer.length]
-             forContext:context];
-    if (_nfcCallback) {
-        _nfcCallback(1, context.nfcTagType, tagId, rawTag);
-    }
-    return YES;
+    [self prepareNFCReaderForContext:context];
+    return context;
 }
 
 - (BOOL)startNFCScanning {
-    JoyConPeripheralContext *context = [self contextForSide:JoyConSide::Right];
-    if (!context) {
-        [self emitTelemetry:"nfc.unavailable"
-                     detail:@"right Joy-Con command characteristic is not connected"
-                       side:JoyConSide::Right
-                       name:nil];
-        return NO;
-    }
-
-    if (context.nfcScanning) {
-        [self emitTelemetry:"nfc.alreadyScanning" detail:@"scan request ignored" forContext:context];
-        return YES;
-    }
-
-    context.nfcScanning = YES;
-    context.nfcOutputCounter = 0;
-    context.nfcFrameCount = 0;
-    context.lastNFCUID = nil;
-    context.nfcRequireRemoval = NO;
-    [context.nfcPollTimer invalidate];
-    context.nfcPollTimer = nil;
-    [self resetNFCReadStateForContext:context];
-
-    [self emitTelemetry:"nfc.start"
-                 detail:@"right stick NFC touchpoint; using Switch 2 sidechannel NFC commands"
-             forContext:context];
+    JoyConPeripheralContext *context = [self nfcContext];
+    if (!context) return NO;
+    context->_nfc.Start();
     [self emitStatus:"nfcScanning" message:"NFC scanning active" forContext:context];
-
-    [self enqueueNFCEnterScanForContext:context];
     return YES;
-}
-
-- (BOOL)runNFCProtocolProbe {
-    JoyConPeripheralContext *context = [self contextForSide:JoyConSide::Right];
-    if (context) {
-        [self emitTelemetry:"nfc.probe"
-                     detail:@"using the marker-correct state machine; unsafe marker permutations removed"
-                 forContext:context];
-    }
-    return [self startNFCScanning];
 }
 
 - (void)stopNFCScanning {
     JoyConPeripheralContext *context = [self contextForSide:JoyConSide::Right];
-    if (!context) {
-        return;
-    }
-    BOOL wasScanning = context.nfcScanning;
-    context.nfcScanning = NO;
-    context.nfcPhase = JoyConNFCPhaseIdle;
-    context.nfcRequireRemoval = NO;
-    context.lastNFCUID = nil;
+    if (!context || !context->_nfc.active()) return;
+    context->_nfc.Stop();
     [context.nfcPollTimer invalidate];
     context.nfcPollTimer = nil;
-    [self resetNFCReadStateForContext:context];
-
-    if (!wasScanning) {
-        return;
-    }
-
-    [self emitTelemetry:"nfc.stop" detail:@"stopping Switch 2 NFC transaction state machine" forContext:context];
-    [self enqueueSwitch2NFCSubcommand:0x04
-                                marker:0x00
-                               payload:nil
-                                length:0
-                                 label:@"nfc deactivate reader"
-                             forContext:context];
     [self emitStatus:"ready" message:"NFC scanning stopped" forContext:context];
 }
 
-- (BOOL)parseNFCRegion:(const uint8_t *)bytes
-                length:(NSUInteger)length
-               context:(JoyConPeripheralContext *)context {
-    if (!bytes || length < 10 || !context.nfcScanning) {
-        return NO;
-    }
-
-    context.nfcFrameCount += 1;
-    if (context.nfcFrameCount <= 10 || context.nfcFrameCount % 40 == 0) {
-        NSData *sample = [NSData dataWithBytes:bytes length:std::min<NSUInteger>(length, 96)];
-        [self emitTelemetry:"nfc.frame"
-                     detail:[NSString stringWithFormat:@"count=%lu length=%lu bytes=%@",
-                             (unsigned long)context.nfcFrameCount,
-                             (unsigned long)length,
-                             [self hexStringForData:sample maxBytes:96]]
-                 forContext:context];
-    }
-
-    for (NSUInteger i = 0; i + 5 < length; i++) {
-        uint8_t uidLength = bytes[i + 4];
-        BOOL plausibleHeader = bytes[i] == 0x01 &&
-                               bytes[i + 1] == 0x01 &&
-                               bytes[i + 3] == 0x00 &&
-                               (uidLength == 4 || uidLength == 7 || uidLength == 10);
-        if (!plausibleHeader || i + 5 + uidLength > length) {
-            continue;
-        }
-
-        const uint8_t *uidBytes = bytes + i + 5;
-        BOOL uidNonZero = NO;
-        for (uint8_t j = 0; j < uidLength; j++) {
-            if (uidBytes[j] != 0) {
-                uidNonZero = YES;
-                break;
-            }
-        }
-        if (!uidNonZero) {
-            continue;
-        }
-
-        std::vector<uint8_t> tagId(uidBytes, uidBytes + uidLength);
-        NSString *uid = [self compactHexForVector:tagId];
-        if ([uid isEqualToString:context.lastNFCUID]) {
-            return YES;
-        }
-
-        NSUInteger payloadLength = std::min<NSUInteger>(length, 192);
-        std::vector<uint8_t> payload(bytes, bytes + payloadLength);
-        uint8_t tagType = bytes[i + 2];
-        context.lastNFCUID = uid;
-
-        [self emitTelemetry:"nfc.tag"
-                     detail:[NSString stringWithFormat:@"uid=%@ type=0x%02X payloadLength=%lu",
-                             uid,
-                             tagType,
-                             (unsigned long)payload.size()]
-                 forContext:context];
-        if (_nfcCallback) {
-            _nfcCallback(1, tagType, tagId, payload);
-        }
-        return YES;
-    }
-
-    for (NSUInteger i = 0; i + 4 < length; i++) {
-        uint8_t uidLength = bytes[i + 3];
-        BOOL plausibleHeader = bytes[i] == 0x01 &&
-                               bytes[i + 1] == 0x02 &&
-                               bytes[i + 2] == 0x00 &&
-                               (uidLength == 4 || uidLength == 7 || uidLength == 10);
-        if (!plausibleHeader || i + 4 + uidLength > length) {
-            continue;
-        }
-
-        const uint8_t *uidBytes = bytes + i + 4;
-        BOOL uidNonZero = NO;
-        for (uint8_t j = 0; j < uidLength; j++) {
-            if (uidBytes[j] != 0) {
-                uidNonZero = YES;
-                break;
-            }
-        }
-        if (!uidNonZero) {
-            continue;
-        }
-
-        std::vector<uint8_t> tagId(uidBytes, uidBytes + uidLength);
-        NSString *uid = [self compactHexForVector:tagId];
-        if ([uid isEqualToString:context.lastNFCUID]) {
-            return YES;
-        }
-
-        NSUInteger payloadLength = std::min<NSUInteger>(length, 192);
-        std::vector<uint8_t> payload(bytes, bytes + payloadLength);
-        uint8_t tagType = bytes[i + 1];
-        context.lastNFCUID = uid;
-
-        [self emitTelemetry:"nfc.tag"
-                     detail:[NSString stringWithFormat:@"uid=%@ type=0x%02X payloadLength=%lu",
-                             uid,
-                             tagType,
-                             (unsigned long)payload.size()]
-                 forContext:context];
-        if (_nfcCallback) {
-            _nfcCallback(1, tagType, tagId, payload);
-        }
-        return YES;
-    }
-    return NO;
+- (BOOL)writeNFCTag:(const std::vector<uint8_t> &)uid userData:(const std::vector<uint8_t> &)userData {
+    JoyConPeripheralContext *context = [self nfcContext];
+    if (!context) return NO;
+    context->_nfc.Write(uid, userData);
+    return YES;
 }
 
-- (BOOL)handleNFCInputData:(NSData *)data forContext:(JoyConPeripheralContext *)context {
-    if (!data || !context.nfcScanning || context.side != JoyConSide::Right) {
-        return NO;
-    }
-
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    NSUInteger length = data.length;
-    BOOL looksLikeLargeMCUReport = length > 80 || (length > 0 && bytes[0] == 0x31);
-    if (!looksLikeLargeMCUReport) {
-        return NO;
-    }
-
-    BOOL found = NO;
-    if (length > 49 && bytes[0] == 0x31) {
-        found = [self parseNFCRegion:bytes + 49 length:length - 49 context:context];
-    }
-    if (!found) {
-        found = [self parseNFCRegion:bytes length:length context:context];
-    }
-    return looksLikeLargeMCUReport || found;
+- (void)cancelNFCWrite {
+    JoyConPeripheralContext *context = [self contextForSide:JoyConSide::Right];
+    if (context) context->_nfc.CancelWrite();
 }
 
-- (BOOL)handleNFCResponseData:(NSData *)data forContext:(JoyConPeripheralContext *)context {
-    if (!data || !context.nfcScanning || context.side != JoyConSide::Right) {
-        return NO;
-    }
-
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    NSUInteger length = data.length;
-    if (length < 8 || bytes[0] != 0x01) {
-        return NO;
-    }
-
-    uint8_t subcommand = bytes[3];
-    BOOL isNFCSetupResponse = subcommand == 0x03 ||
-                              subcommand == 0x04;
-    BOOL isNFCResponse = subcommand == 0x05 ||
-                         subcommand == 0x06 ||
-                         subcommand == 0x0C ||
-                         subcommand == 0x14 ||
-                         subcommand == 0x15;
-    if (!isNFCResponse && !isNFCSetupResponse) {
-        return NO;
-    }
-
-    NSData *sample = [NSData dataWithBytes:bytes length:std::min<NSUInteger>(length, 192)];
-    [self emitTelemetry:"nfc.response"
-                 detail:[NSString stringWithFormat:@"subcommand=0x%02X length=%lu bytes=%@",
-                         subcommand,
-                         (unsigned long)length,
-                         [self hexStringForData:sample maxBytes:192]]
-             forContext:context];
-
-    BOOL commandAccepted = bytes[1] == 0x01;
-    if (!commandAccepted) {
-        [self emitTelemetry:"nfc.commandRejected"
-                     detail:[NSString stringWithFormat:@"subcommand=0x%02X direction=0x%02X expected=0x01",
-                             subcommand, bytes[1]]
-                 forContext:context];
-        if (subcommand == 0x15) {
-            [self emitNFCTagStatus:0x07 detail:0x4a forContext:context];
-            [self leaveNFCTransactionForContext:context requireRemoval:YES];
-        } else {
-            [self scheduleNFCStatusForContext:context delay:0.20];
-        }
-        return YES;
-    }
-
-    if (subcommand == 0x03) {
-        context.nfcPhase = context.nfcRequireRemoval
-            ? JoyConNFCPhaseWaitingForRemoval
-            : JoyConNFCPhaseWaitingForTag;
-        [self scheduleNFCStatusForContext:context delay:0.04];
-        return YES;
-    }
-
-    if (subcommand == 0x04) {
-        if (context.nfcScanning) {
-            __weak typeof(self) weakSelf = self;
-            __weak JoyConPeripheralContext *weakContext = context;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                typeof(self) strongSelf = weakSelf;
-                JoyConPeripheralContext *strongContext = weakContext;
-                if (strongSelf && strongContext && strongContext.nfcScanning) {
-                    [strongSelf enqueueNFCEnterScanForContext:strongContext];
-                }
-            });
-        }
-        return YES;
-    }
-
-    if (subcommand == 0x06) {
-        context.nfcPhase = JoyConNFCPhaseWaitingForReadReady;
-        [self scheduleNFCStatusForContext:context delay:0.04];
-        return YES;
-    }
-
-    if (subcommand == 0x05) {
-        if (length < 10) {
-            [self scheduleNFCStatusForContext:context delay:0.20];
-            return YES;
-        }
-
-        uint8_t nfcState = bytes[8];
-        uint8_t nfcDetail = bytes[9];
-        [self emitTelemetry:"nfc.state"
-                     detail:[NSString stringWithFormat:@"state=0x%02X detail=0x%02X phase=%ld poll=%lu",
-                             nfcState, nfcDetail, (long)context.nfcPhase,
-                             (unsigned long)context.nfcStatusPollCount]
-                 forContext:context];
-
-        if (nfcState == 0x09) {
-            if (length < 17) {
-                [self scheduleNFCStatusForContext:context delay:0.20];
-                return YES;
-            }
-            uint8_t uidLength = bytes[16];
-            if ((uidLength != 4 && uidLength != 7 && uidLength != 10) || 17 + uidLength > length) {
-                [self emitTelemetry:"nfc.invalidIdentity"
-                             detail:[NSString stringWithFormat:@"uidLength=%u responseLength=%lu",
-                                     uidLength, (unsigned long)length]
-                         forContext:context];
-                [self scheduleNFCStatusForContext:context delay:0.20];
-                return YES;
-            }
-
-            NSData *tagID = [NSData dataWithBytes:bytes + 17 length:uidLength];
-            const uint8_t *tagIDBytes = (const uint8_t *)tagID.bytes;
-            std::vector<uint8_t> tagIDVector(tagIDBytes, tagIDBytes + tagID.length);
-            NSString *uid = [self compactHexForVector:tagIDVector];
-            if (context.nfcRequireRemoval && [uid isEqualToString:context.lastNFCUID]) {
-                [self scheduleNFCStatusForContext:context delay:0.15];
-                return YES;
-            }
-
-            context.nfcTagID = tagID;
-            context.nfcTagType = bytes[14];
-            context.lastNFCUID = uid;
-            context.nfcRequireRemoval = NO;
-            context.nfcStatusPollCount = 0;
-            [context.nfcReadBuffer setLength:0];
-            [self emitTelemetry:"nfc.tagDetected"
-                         detail:[NSString stringWithFormat:@"uid=%@ type=0x%02X",
-                                 uid, context.nfcTagType]
-                     forContext:context];
-            if (_nfcCallback) {
-                std::vector<uint8_t> emptyPayload;
-                _nfcCallback(0, context.nfcTagType, tagIDVector, emptyPayload);
-            }
-            [self enqueueNFCReadOperationForContext:context];
-            return YES;
-        }
-
-        if (nfcState == 0x04) {
-            if (context.nfcTagID) {
-                [self enqueueNFCReadBufferForContext:context];
-            } else {
-                [self leaveNFCTransactionForContext:context requireRemoval:NO];
-            }
-            return YES;
-        }
-
-        if (nfcState == 0x07) {
-            if (nfcDetail == 0x41) {
-                if (context.nfcRequireRemoval) {
-                    context.nfcRequireRemoval = NO;
-                    context.lastNFCUID = nil;
-                    [self resetNFCReadStateForContext:context];
-                }
-                context.nfcPhase = JoyConNFCPhaseWaitingForTag;
-                [self scheduleNFCStatusForContext:context delay:0.25];
-            } else {
-                context.nfcPhase = JoyConNFCPhaseError;
-                [self emitNFCTagStatus:nfcState detail:nfcDetail forContext:context];
-                [self emitStatus:"nfcTagRejected"
-                          message:nfcDetail == 0x48
-                              ? "Tag detected, but it is not in the Amiibo format"
-                              : "NFC tag read failed"
-                       forContext:context];
-                [self leaveNFCTransactionForContext:context requireRemoval:YES];
-            }
-            return YES;
-        }
-
-        [self scheduleNFCStatusForContext:context delay:0.10];
-        return YES;
-    }
-
-    if (subcommand == 0x15) {
-        if (length < 12 || bytes[8] != 0x00) {
-            [self emitNFCTagStatus:0x07 detail:0x3e forContext:context];
-            [self leaveNFCTransactionForContext:context requireRemoval:YES];
-            return YES;
-        }
-
-        uint16_t responseOffset = (uint16_t)(bytes[9] | ((uint16_t)bytes[10] << 8));
-        if (responseOffset != context.nfcRequestedOffset || responseOffset != context.nfcReadBuffer.length) {
-            [self emitTelemetry:"nfc.offsetMismatch"
-                         detail:[NSString stringWithFormat:@"requested=%lu response=%u assembled=%lu",
-                                 (unsigned long)context.nfcRequestedOffset,
-                                 (unsigned)responseOffset,
-                                 (unsigned long)context.nfcReadBuffer.length]
-                     forContext:context];
-            [self emitNFCTagStatus:0x07 detail:0x4a forContext:context];
-            [self leaveNFCTransactionForContext:context requireRemoval:YES];
-            return YES;
-        }
-
-        NSUInteger available = length - 11;
-        NSUInteger remaining = kJoyConNFCReadPayloadLength - context.nfcReadBuffer.length;
-        NSUInteger appendLength = MIN(available, remaining);
-        [context.nfcReadBuffer appendBytes:bytes + 11 length:appendLength];
-        [self emitTelemetry:"nfc.buffer"
-                     detail:[NSString stringWithFormat:@"offset=%u chunk=%lu assembled=%lu/%lu",
-                             (unsigned)responseOffset,
-                             (unsigned long)appendLength,
-                             (unsigned long)context.nfcReadBuffer.length,
-                             (unsigned long)kJoyConNFCReadPayloadLength]
-                 forContext:context];
-
-        if (context.nfcReadBuffer.length < kJoyConNFCReadPayloadLength) {
-            [self enqueueNFCReadBufferForContext:context];
-        } else {
-            [self validateAndPublishNFCReadForContext:context];
-            [self leaveNFCTransactionForContext:context requireRemoval:YES];
-        }
-        return YES;
-    }
-
-    return isNFCResponse || isNFCSetupResponse;
+- (BOOL)sendNFCDiagnostic:(uint8_t)subcommand marker:(uint8_t)marker payload:(const std::vector<uint8_t> &)payload {
+    // Reading only. The write commands always go through NFCReader, which
+    // checks the tag first.
+    static const uint8_t allowed[] = {nfc::kStartPolling, nfc::kStopPolling, nfc::kGetStatus,
+                                      nfc::kReadTag, 0x0C, nfc::kReadBuffer};
+    if (std::find(std::begin(allowed), std::end(allowed), subcommand) == std::end(allowed)) return NO;
+    JoyConPeripheralContext *context = [self nfcContext];
+    if (!context || context->_nfc.active()) return NO;
+    [self sendNFCSubcommand:subcommand marker:marker payload:payload toContext:context];
+    return YES;
 }
 
 #pragma mark - CBCentralManagerDelegate
@@ -2415,7 +1798,12 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
     if ([characteristic isEqual:context.responseCharacteristic]) {
         std::cout << "[BLE] " << [[self labelForSide:context.side] UTF8String]
                   << " command response (" << data.length << " bytes)" << std::endl;
-        BOOL nfcResponse = [self handleNFCResponseData:data forContext:context];
+        const BOOL nfcResponse = context.side == JoyConSide::Right && data.length > 0
+            && ((const uint8_t *)data.bytes)[0] == nfc::kCommand;
+        if (nfcResponse) {
+            [self emitTelemetry:"nfc.response" detail:[self hexStringForData:data maxBytes:192] forContext:context];
+            context->_nfc.OnResponse((const uint8_t *)data.bytes, data.length);
+        }
         [self emitTelemetry:"command.response"
                      detail:[NSString stringWithFormat:@"length=%lu bytes=%@",
                              (unsigned long)data.length,
@@ -2438,9 +1826,6 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
 
     if ([characteristic isEqual:context.inputCharacteristic]) {
         const uint8_t *bytes = (const uint8_t *)data.bytes;
-        if ([self handleNFCInputData:data forContext:context]) {
-            return;
-        }
         std::vector<uint8_t> buffer(bytes, bytes + data.length);
         if (_dataCallback) {
             _dataCallback(buffer, context.side);

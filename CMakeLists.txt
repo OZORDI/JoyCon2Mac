@@ -99,6 +99,8 @@ set(SOURCES
     JoyCon2Mac/main.mm
     JoyCon2Mac/BLEManager.mm
     JoyCon2Mac/JoyConDecoder.cpp
+    JoyCon2Mac/NFCProtocol.cpp
+    JoyCon2Mac/NFCReader.cpp
     JoyCon2Mac/TelemetryStream.cpp
     JoyCon2Mac/PairingManager.mm
     JoyCon2Mac/DriverKitClient.mm
@@ -117,6 +119,8 @@ set_source_files_properties(
 set(HEADERS
     JoyCon2Mac/BLEManager.h
     JoyCon2Mac/JoyConDecoder.h
+    JoyCon2Mac/NFCProtocol.h
+    JoyCon2Mac/NFCReader.h
     JoyCon2Mac/TelemetryStream.h
     JoyCon2Mac/PairingManager.h
     JoyCon2Mac/DriverKitClient.h
@@ -165,6 +169,25 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
     )
     add_test(NAME joycon_decoder_tests COMMAND joycon_decoder_tests)
+
+    add_executable(nfc_protocol_tests
+        tests/NFCProtocolTests.cpp
+        JoyCon2Mac/NFCProtocol.cpp
+    )
+    target_include_directories(nfc_protocol_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+    )
+    add_test(NAME nfc_protocol_tests COMMAND nfc_protocol_tests)
+
+    add_executable(nfc_reader_tests
+        tests/NFCReaderTests.cpp
+        JoyCon2Mac/NFCReader.cpp
+        JoyCon2Mac/NFCProtocol.cpp
+    )
+    target_include_directories(nfc_reader_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+    )
+    add_test(NAME nfc_reader_tests COMMAND nfc_reader_tests)
 
     add_executable(telemetry_stream_tests
         tests/TelemetryStreamTests.cpp
