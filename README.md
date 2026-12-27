@@ -88,7 +88,7 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 - Tracks accelerometer and gyroscope data per Joy-Con.
 - Shows individual and fused IMU telemetry in the app.
 - Displays a 3D orientation preview, pitch/roll/yaw values, and raw gyro/accelerometer values.
-- Uses gravity for pitch/roll. Absolute yaw is gyro-only and will drift because Joy-Cons do not provide a magnetometer.
+- Uses gravity for pitch/roll. Yaw is gyro-only: it holds while a Joy-Con is at rest and recenters when held still near straight ahead. Use Recenter, or double-click the 3D view, to do it by hand.
 
 ### Remapping
 
@@ -113,7 +113,7 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 - The DriverKit extension is currently local/unverified and needs SIP plus AMFI disabled.
 - NFC UI exists, but the backend is not finished.
 - True macOS trackpad multitouch gestures are not implemented. Mouse mode is a HID mouse with wheel scrolling, not a virtual trackpad.
-- Joy-Con yaw cannot be absolute without a magnetometer. It can be integrated while moving, but it will drift.
+- Joy-Con yaw is integrated from the gyro, so it can drift while moving. Joy-Con 2 has a magnetometer (input report offset `0x19`), but this project does not use it yet.
 - Automatic wake/reconnect depends on the Joy-Con's stored pairing state and macOS BLE behavior. If a Joy-Con stops reconnecting from normal button presses, hold `SYNC` to re-enter pairing mode.
 
 ## Recommended Modes

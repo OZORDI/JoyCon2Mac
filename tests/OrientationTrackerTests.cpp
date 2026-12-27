@@ -101,6 +101,40 @@ void TestLongGapLevelsInsteadOfSpinning() {
     Check(error < 0.01, "gap must not integrate", error);
 }
 
+// The heading in degrees, left positive.
+double Heading(const OrientationTracker &t) {
+    const Vec right = Rotate(Of(t), {1, 0, 0});
+    return std::atan2(right.y, right.x) * 180.0 / M_PI;
+}
+
+void TestHeadingHoldsAtRest() {
+    // A minute on the desk with 0.5 deg/s of offset left, 30 degrees without
+    // the hold, and the vibration a real desk shows.
+    OrientationTracker t;
+    for (int i = 0; i < 2000; ++i) t.update(0, i % 2 ? 2 : -2, 0.5, 0, 0, i % 3 ? 1 : 1.005, 0.03);
+    Check(std::fabs(Heading(t)) < 0.5, "heading at rest", Heading(t));
+}
+
+void TestTurnRightAfterRestCounts() {
+    OrientationTracker t;
+    const double error = Play(t, [](double s) {
+        return Pose(0, 0, 30 * (1 - std::cos(M_PI * std::clamp((s - 5) / 0.5, 0.0, 1.0))));
+    }, 6);
+    Check(error < 1, "turn after rest", error);
+}
+
+void TestSlowTurnIsNotRest() {
+    OrientationTracker t;
+    const double error = Play(t, [](double s) { return Pose(0, 0, 2 * s); }, 30);
+    Check(error < 1, "slow turn", error);
+}
+
+void TestTiltFollowsGravityAtRest() {
+    OrientationTracker t;
+    const double error = Play(t, [](double s) { return Pose(0.8 * s, 0, 0); }, 30);
+    Check(error < 1, "slow tilt", error);
+}
+
 void TestNoDataStaysInvalid() {
     OrientationTracker t;
     t.update(0, 0, 0, 0, 0, 0, 0.03);
@@ -114,6 +148,10 @@ int main() {
     TestTiltingInCirclesDoesNotTurnTheHeading();
     TestWrongTiltRecoversWithoutTurningHeading();
     TestLongGapLevelsInsteadOfSpinning();
+    TestHeadingHoldsAtRest();
+    TestTurnRightAfterRestCounts();
+    TestSlowTurnIsNotRest();
+    TestTiltFollowsGravityAtRest();
     TestNoDataStaysInvalid();
     std::cout << "OrientationTracker tests passed\n";
     return 0;

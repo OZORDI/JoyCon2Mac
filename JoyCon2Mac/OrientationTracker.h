@@ -28,6 +28,16 @@ public:
     // Past this gap the rotation in between is unknown: keep the heading and
     // take the tilt from gravity.
     static constexpr double kMaxStepSeconds = 0.25;
+    // A Joy-Con is at rest once the accelerometer has been steady and the
+    // average turn rate below kRestRate for kRestSeconds. What the gyro still
+    // reports then is offset error and noise. The average, because on a desk
+    // single reports reach several deg/s; one above kRestPeak ends the rest at
+    // once, so the start of a real turn is not lost.
+    static constexpr double kRestRate = 1.0;       // deg/s
+    static constexpr double kRestPeak = 6.0;       // deg/s
+    static constexpr double kRestAccel = 0.02;     // G; a hand wobbles more
+    static constexpr double kRestSeconds = 0.5;
+    static constexpr double kRestAverageTime = 0.3;   // seconds
 
     bool valid() const { return valid_; }
     double w() const { return w_; }
@@ -47,7 +57,10 @@ public:
             valid_ = true;
             levelTowards(ax / accel, ay / accel, az / accel, 1.0);
         } else if (dt > 0) {
-            if (dt <= kMaxStepSeconds) {
+            // At rest the rates are left out, so the heading cannot drift. The
+            // tilt still follows gravity below, which never turns the heading.
+            const bool resting = updateRest(gx, gy, gz, ax, ay, az, dt);
+            if (dt <= kMaxStepSeconds && !resting) {
                 // Average of the rates at both ends of the step; at 30 ms per
                 // report a single end is noticeably off during fast turns.
                 // The cross product accounts for the rotation axis itself
@@ -70,6 +83,28 @@ public:
     }
 
 private:
+    static double length(double x, double y, double z) { return std::sqrt(x * x + y * y + z * z); }
+
+    bool updateRest(double gx, double gy, double gz, double ax, double ay, double az, double dt) {
+        if (dt > kMaxStepSeconds || length(gx, gy, gz) > kRestPeak
+            || length(ax - restAccelX_, ay - restAccelY_, az - restAccelZ_) > kRestAccel) {
+            restSeconds_ = 0;
+            restAccelX_ = ax;
+            restAccelY_ = ay;
+            restAccelZ_ = az;
+            averageX_ = gx;
+            averageY_ = gy;
+            averageZ_ = gz;
+            return false;
+        }
+        const double k = 1.0 - std::exp(-dt / kRestAverageTime);
+        averageX_ += (gx - averageX_) * k;
+        averageY_ += (gy - averageY_) * k;
+        averageZ_ += (gz - averageZ_) * k;
+        restSeconds_ = length(averageX_, averageY_, averageZ_) < kRestRate ? restSeconds_ + dt : 0;
+        return restSeconds_ >= kRestSeconds;
+    }
+
     void integrate(double gx, double gy, double gz, double dt) {
         const double rate = std::sqrt(gx * gx + gy * gy + gz * gz);
         if (rate < 1e-9) return;
@@ -118,6 +153,9 @@ private:
     bool valid_ = false;
     double w_ = 1, x_ = 0, y_ = 0, z_ = 0;
     double lastX_ = 0, lastY_ = 0, lastZ_ = 0;
+    double restSeconds_ = 0;
+    double restAccelX_ = 0, restAccelY_ = 0, restAccelZ_ = 0;
+    double averageX_ = 0, averageY_ = 0, averageZ_ = 0;
 };
 
 #endif // ORIENTATION_TRACKER_H

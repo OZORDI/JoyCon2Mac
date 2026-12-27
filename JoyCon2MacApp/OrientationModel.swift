@@ -43,6 +43,62 @@ enum JoyConPose {
     }
 }
 
+/// The heading one Joy-Con counts as straight ahead. Nothing measures where the
+/// screen is, so this starts as wherever the Joy-Con points when its data starts
+/// and then follows small errors: held still close to straight ahead, it is
+/// taken to be pointing straight ahead. One per Joy-Con, because each one's
+/// heading starts and drifts on its own.
+///
+/// A class that views do not observe: it changes with every report, and the
+/// report itself already redraws the view.
+final class HeadingReference {
+    static let stillAngle = 1.5 * Double.pi / 180   // stays within this of one pose...
+    static let stillSeconds = 1.0                   // ...for this long to be still
+    static let captureAngle = 15.0 * Double.pi / 180
+    static let easeSeconds = 1.0
+    /// Below this the right edge is close to vertical and has no steady heading.
+    private static let minimumHorizontal = 0.3
+
+    private var zero: Double?
+    private var anchor: (pose: simd_quatd, time: Double)?
+    private var lastTime = 0.0
+
+    /// Wherever the next report points becomes straight ahead.
+    func reset() {
+        zero = nil
+        anchor = nil
+    }
+
+    func apply(to q: simd_quatd) -> simd_quatd {
+        JoyConPose.recentered(q, heading: zero ?? JoyConPose.heading(of: q))
+    }
+
+    /// Takes one report, nil when the Joy-Con stopped sending. `time` in seconds.
+    func update(_ q: simd_quatd?, at time: Double) {
+        guard let q else { return reset() }
+        let heading = JoyConPose.heading(of: q)
+        let step = min(max(time - lastTime, 0), 0.1)
+        lastTime = time
+        guard let zero, let anchor else {
+            self.zero = zero ?? heading
+            anchor = (q, time)
+            return
+        }
+        let turned = 2 * acos(min(1, abs(simd_dot(anchor.pose.vector, q.vector))))
+        guard turned <= Self.stillAngle else {
+            self.anchor = (q, time)
+            return
+        }
+        let right = q.act(SIMD3(1, 0, 0))
+        guard time - anchor.time >= Self.stillSeconds,
+              hypot(right.x, right.y) >= Self.minimumHorizontal else { return }
+        let offset = remainder(heading - zero, 2 * .pi)
+        if abs(offset) <= Self.captureAngle {
+            self.zero = zero + offset * (1 - exp(-step / Self.easeSeconds))
+        }
+    }
+}
+
 /// Projects model points as seen by someone holding the Joy-Con in front of the
 /// screen, looking forward and down at it. A Joy-Con lying flat therefore
 /// recedes towards the screen and one held upright stands up, as in the hand.

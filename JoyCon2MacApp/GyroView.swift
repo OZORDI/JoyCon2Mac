@@ -161,7 +161,7 @@ struct GyroView: View {
         } content: {
             JoyConOrientationView(left: leftOrientation, right: rightOrientation, source: gyroSource)
 
-            Text("Source: \(gyroSource.rawValue) · pitch and roll are gravity-locked, yaw drifts (no magnetometer)")
+            Text("Source: \(gyroSource.rawValue) · pitch and roll come from gravity, yaw from the gyro. Yaw recenters when held still near straight ahead.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -305,15 +305,13 @@ struct JoyConOrientationView: View {
     let right: simd_quatd?
     let source: GyroSource
 
-    // The heading each Joy-Con counts as straight ahead. Only yaw needs this:
-    // there is no magnetometer, so its zero is wherever the user says it is.
-    // Per side, because each Joy-Con's heading starts and drifts on its own.
-    @State private var leftHeading: Double?
-    @State private var rightHeading: Double?
+    @Environment(\.isActivePane) private var isActivePane
+    @State private var leftReference = HeadingReference()
+    @State private var rightReference = HeadingReference()
 
     private var orientation: simd_quatd? {
-        let l = left.map { JoyConPose.recentered($0, heading: leftHeading ?? JoyConPose.heading(of: $0)) }
-        let r = right.map { JoyConPose.recentered($0, heading: rightHeading ?? JoyConPose.heading(of: $0)) }
+        let l = left.map(leftReference.apply)
+        let r = right.map(rightReference.apply)
         switch source {
         case .left: return l
         case .right: return r
@@ -323,16 +321,9 @@ struct JoyConOrientationView: View {
         }
     }
 
-    /// Straight ahead is where a Joy-Con points when its data starts, and again
-    /// when it returns after dropping out.
-    private func startingHeading(_ current: Double?, for q: simd_quatd?) -> Double? {
-        guard let q else { return nil }
-        return current ?? JoyConPose.heading(of: q)
-    }
-
     private func recenter() {
-        leftHeading = left.map(JoyConPose.heading)
-        rightHeading = right.map(JoyConPose.heading)
+        leftReference.reset()
+        rightReference.reset()
     }
 
     var body: some View {
@@ -358,6 +349,8 @@ struct JoyConOrientationView: View {
 
                     Spacer()
 
+                    // The view recenters by itself only near straight ahead;
+                    // this is for when yaw has drifted further than that.
                     Button {
                         recenter()
                     } label: {
@@ -373,12 +366,16 @@ struct JoyConOrientationView: View {
         .frame(height: 320)
         .well()
         .clipShape(RoundedRectangle(cornerRadius: Layout.wellRadius, style: .continuous))
-        .onAppear(perform: recenter)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: recenter)
+        // Panes stay alive once opened, so onAppear would run only the first
+        // time. While hidden this view gets no reports.
+        .onChange(of: isActivePane) { if $0 { recenter() } }
         // Uses the value passed in: this form of onChange runs with the view as
         // it was before the change, where `left` and `right` are still nil when
         // a Joy-Con first sends data.
-        .onChange(of: left) { leftHeading = startingHeading(leftHeading, for: $0) }
-        .onChange(of: right) { rightHeading = startingHeading(rightHeading, for: $0) }
+        .onChange(of: left) { leftReference.update($0, at: ProcessInfo.processInfo.systemUptime) }
+        .onChange(of: right) { rightReference.update($0, at: ProcessInfo.processInfo.systemUptime) }
     }
 
     private func angleReadout(label: String, value: Double, color: Color) -> some View {
