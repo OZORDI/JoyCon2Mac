@@ -1035,7 +1035,7 @@ class DaemonBridge: ObservableObject {
             default: normalizedSide == "right" ? "Joy-Con R" : "Joy-Con L"
         )
         let message = stringValue(object["message"], default: "")
-        let connectedStatuses = ["bleConnected", "servicesReady", "initializing", "ready", "streaming", "commandTimeout"]
+        let connectedStatuses = ["bleConnected", "servicesReady", "initializing", "ready", "streaming", "nfcScanning", "commandTimeout"]
         return ControllerStatusSnapshot(
             side: normalizedSide,
             status: rawStatus,

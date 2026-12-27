@@ -90,6 +90,12 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 - Displays a 3D orientation preview, pitch/roll/yaw values, and raw gyro/accelerometer values.
 - Uses gravity for pitch/roll. Absolute yaw is gyro-only and will drift because Joy-Cons do not provide a magnetometer.
 
+### NFC
+
+- Detects cards and tags held on the right Joy-Con's stick, and shows their type, UID and chip maker. Cards can be named.
+- Reads NTAG213/215/216, Ultralight and Amiibo tags: links, text, contacts, Wi-Fi names, and the raw memory.
+- Writes a link or text to an unlocked NTAG or Ultralight tag, then reads it back to check it. Experimental.
+
 ### Remapping
 
 - Lets the four rail buttons be remapped:
@@ -111,7 +117,7 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 ## Known Limitations
 
 - The DriverKit extension is currently local/unverified and needs SIP plus AMFI disabled.
-- NFC UI exists, but the backend is not finished.
+- NFC reading and writing of NTAG tags and Amiibo has only been tested with a simulated tag. Bank, transit and MIFARE Classic cards are identified but cannot be read. See [docs/nfc-protocol.md](docs/nfc-protocol.md).
 - True macOS trackpad multitouch gestures are not implemented. Mouse mode is a HID mouse with wheel scrolling, not a virtual trackpad.
 - Joy-Con yaw cannot be absolute without a magnetometer. It can be integrated while moving, but it will drift.
 - Automatic wake/reconnect depends on the Joy-Con's stored pairing state and macOS BLE behavior. If a Joy-Con stops reconnecting from normal button presses, hold `SYNC` to re-enter pairing mode.
@@ -222,6 +228,7 @@ joycon2-mac-driver/
 │   ├── GyroView.swift
 │   ├── OrientationModel.swift
 │   ├── NFCView.swift
+│   ├── NFCTag.swift
 │   ├── SettingsView.swift
 │   ├── DriverExtensionInstaller.swift
 │   ├── SystemIntegration.swift
